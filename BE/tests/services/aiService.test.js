@@ -237,7 +237,7 @@ describe("FreeModel (OpenAI-compatible) provider routing", () => {
       FREEMODEL_BASE_URL: "https://freemodel.in/v1",
       FREEMODEL_TEXT_MODEL: "gpt-6-luna",
       FREEMODEL_ANALYSIS_MODEL: "gpt-6-luna",
-      FREEMODEL_TEXT_FALLBACK_MODELS: "gpt-6.2-astra",
+      FREEMODEL_TEXT_FALLBACK_MODELS: "claude-haiku-5.5,deepseek-v4.1-flash-1017",
     };
     delete process.env.GEMINI_API_KEY;
     postSpy = jest.spyOn(axios, "post");
@@ -376,7 +376,7 @@ describe("FreeModel (OpenAI-compatible) provider routing", () => {
     expect(output).toBe("Fallback reply");
     expect(postSpy).toHaveBeenCalledTimes(2);
     expect(postSpy.mock.calls[0][1].model).toBe("gpt-6-luna");
-    expect(postSpy.mock.calls[1][1].model).toBe("gpt-6.2-astra");
+    expect(postSpy.mock.calls[1][1].model).toBe("claude-haiku-5.5");
     expect(warnSpy).toHaveBeenCalled();
   });
 
