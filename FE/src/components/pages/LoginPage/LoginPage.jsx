@@ -10,7 +10,6 @@ import {
   clearStoredSession,
   getAccessToken,
   getStoredRole,
-  getStoredUser,
   isTokenValid,
   storeAuthSession,
 } from "../../../utils/authToken";

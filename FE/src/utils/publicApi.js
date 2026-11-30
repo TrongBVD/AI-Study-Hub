@@ -11,9 +11,6 @@ export const getPublicLibraries = (tagQuery = "") =>
 export const getPublicLibrary = (libraryId) =>
   api.get(`/public/libraries/${libraryId}`).then((res) => res.data.data);
 
-export const recordPublicLibraryDownload = (libraryId) =>
-  api.post(`/public/libraries/${libraryId}/download`).then((res) => res.data.data);
-
 export const viewPublicDocument = (documentId) =>
   api.get(`/public/documents/${documentId}/view`).then((res) => res.data.data);
 

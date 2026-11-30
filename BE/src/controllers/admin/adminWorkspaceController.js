@@ -18,8 +18,28 @@ exports.getDeletedWorkspaces = async (req, res) => {
       .order("deleted_at", { ascending: false });
     if (error) throw error;
 
-    const rows = await Promise.all((workspaces || []).map(async (workspace) => {
-      const documents = await getWorkspaceDocuments(workspace.id);
+    const workspaceList = workspaces || [];
+    const workspaceIds = workspaceList.map((ws) => ws.id).filter(Boolean);
+    const documentsByWorkspaceId = new Map();
+
+    if (workspaceIds.length > 0) {
+      const { data: allDocuments, error: docError } = await supabase
+        .from("documents")
+        .select("id, title, file_url, file_size_bytes, status, workspace_id, library_id, deleted_at")
+        .in("workspace_id", workspaceIds);
+      if (docError) throw docError;
+
+      for (const document of allDocuments || []) {
+        const wsId = document.workspace_id;
+        if (!documentsByWorkspaceId.has(wsId)) {
+          documentsByWorkspaceId.set(wsId, []);
+        }
+        documentsByWorkspaceId.get(wsId).push(document);
+      }
+    }
+
+    const rows = workspaceList.map((workspace) => {
+      const documents = documentsByWorkspaceId.get(workspace.id) || [];
       const reclaimable = documents.filter((document) => !document.library_id);
       return {
         ...workspace,
@@ -27,7 +47,7 @@ exports.getDeletedWorkspaces = async (req, res) => {
         preservedDocumentCount: documents.length - reclaimable.length,
         reclaimableBytes: reclaimable.reduce((total, document) => total + Number(document.file_size_bytes || 0), 0),
       };
-    }));
+    });
 
     return res.status(200).json({ status: "success", data: rows });
   } catch (error) {

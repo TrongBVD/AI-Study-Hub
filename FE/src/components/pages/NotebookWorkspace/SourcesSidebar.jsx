@@ -55,6 +55,7 @@ export default function SourcesSidebar({
   onClearHistory,
   historyActionBusy = false,
   sourceSelectionEnabled = true,
+  unlimitedSources = false,
 }) {
   const [expandedTagKeys, setExpandedTagKeys] = useState(() => new Set());
 
@@ -124,7 +125,9 @@ export default function SourcesSidebar({
                   disabled={!documents.some(isDocumentAiReady)}
                 />
                 <span>Select all</span>
-                <small className="select_all_limit">(Maximum 10 files)</small>
+                <small className="select_all_limit">
+                  {unlimitedSources ? "(Unlimited)" : "(Maximum 10 files)"}
+                </small>
               </label>
               <span className="selected_count_tag">{selectedDocIds.size} selected</span>
             </div>

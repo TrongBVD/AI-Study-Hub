@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import Chart from "react-apexcharts";
 import {
   getActivityLogs,
@@ -108,6 +109,7 @@ function getBaseChartOptions(categories = []) {
 }
 
 function AdminDashboardPage() {
+  const navigate = useNavigate();
   const [stats, setStats] = useState(null);
   const [users, setUsers] = useState([]);
   const [logs, setLogs] = useState([]);
@@ -149,7 +151,6 @@ function AdminDashboardPage() {
 
   useEffect(() => {
     // Initial dashboard hydration is an intentional mount-time side effect.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     loadDashboard();
   }, []);
 

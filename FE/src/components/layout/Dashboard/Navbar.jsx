@@ -537,14 +537,35 @@ function Navbar({
           <span className="daily_ai_quota_icon" aria-hidden="true"><HiOutlineSparkles /></span>
           <div className="daily_ai_quota_content">
             <div className="daily_ai_quota_heading">
-              <span>Daily AI uses remaining</span>
-              <strong>{aiUsage ? aiUsage.chatsRemaining : "—"}<small> / {aiUsage?.chatLimit ?? "—"}</small></strong>
+              <span>{aiUsage?.isUnlimited ? "AI chatbot quota" : "Daily AI uses remaining"}</span>
+              {aiUsage?.isUnlimited ? (
+                <strong>∞ Unlimited</strong>
+              ) : (
+                <strong>{aiUsage ? aiUsage.chatsRemaining : "—"}<small> / {aiUsage?.chatLimit ?? "—"}</small></strong>
+              )}
             </div>
-            <div className="daily_ai_quota_progress" role="progressbar" aria-label="AI uses remaining today" aria-valuemin="0" aria-valuemax={aiUsage?.chatLimit || 0} aria-valuenow={aiUsage?.chatsRemaining || 0}>
-              <span style={{ width: aiUsage?.chatLimit ? `${Math.max(0, Math.min(100, (aiUsage.chatsRemaining / aiUsage.chatLimit) * 100))}%` : "0%" }} />
+            <div
+              className="daily_ai_quota_progress"
+              role="progressbar"
+              aria-label="AI uses remaining today"
+              aria-valuemin="0"
+              aria-valuemax={aiUsage?.isUnlimited ? 100 : (aiUsage?.chatLimit || 0)}
+              aria-valuenow={aiUsage?.isUnlimited ? 100 : (aiUsage?.chatsRemaining || 0)}
+            >
+              <span
+                style={{
+                  width: aiUsage?.isUnlimited
+                    ? "100%"
+                    : aiUsage?.chatLimit
+                      ? `${Math.max(0, Math.min(100, (aiUsage.chatsRemaining / aiUsage.chatLimit) * 100))}%`
+                      : "0%",
+                }}
+              />
             </div>
           </div>
-          <span className="daily_ai_quota_reset">Resets daily</span>
+          <span className="daily_ai_quota_reset">
+            {aiUsage?.isUnlimited ? "No limit" : "Resets daily"}
+          </span>
         </section>
       ) : (
         <form className="search_box" onSubmit={handleSearchSubmit}>

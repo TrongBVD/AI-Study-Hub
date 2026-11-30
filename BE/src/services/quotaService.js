@@ -16,6 +16,19 @@ async function recordDailyQuotaUpload(userId, bytesUploaded) {
   const bytes = Number(bytesUploaded) || 0;
 
   try {
+    if (typeof supabase.rpc === "function") {
+      const { error: rpcError } = await supabase.rpc(
+        "increment_daily_quota_usage",
+        {
+          p_user_id: userId,
+          p_usage_date: today,
+          p_bytes_uploaded: bytes,
+          p_bytes_downloaded: 0,
+        },
+      );
+      if (!rpcError) return;
+    }
+
     const { data: existing } = await supabase
       .from("daily_quota_usage")
       .select("id, bytes_uploaded")
@@ -59,6 +72,19 @@ async function recordDailyQuotaDownload(userId, bytesDownloaded) {
   const bytes = Number(bytesDownloaded) || 0;
 
   try {
+    if (typeof supabase.rpc === "function") {
+      const { error: rpcError } = await supabase.rpc(
+        "increment_daily_quota_usage",
+        {
+          p_user_id: userId,
+          p_usage_date: today,
+          p_bytes_uploaded: 0,
+          p_bytes_downloaded: bytes,
+        },
+      );
+      if (!rpcError) return;
+    }
+
     const { data: existing } = await supabase
       .from("daily_quota_usage")
       .select("id, bytes_downloaded")
@@ -102,6 +128,19 @@ async function recordDailyQuotaDelete(userId, bytesDeleted) {
   const bytes = Number(bytesDeleted) || 0;
 
   try {
+    if (typeof supabase.rpc === "function") {
+      const { error: rpcError } = await supabase.rpc(
+        "increment_daily_quota_usage",
+        {
+          p_user_id: userId,
+          p_usage_date: today,
+          p_bytes_uploaded: -bytes,
+          p_bytes_downloaded: 0,
+        },
+      );
+      if (!rpcError) return;
+    }
+
     const { data: existing } = await supabase
       .from("daily_quota_usage")
       .select("id, bytes_uploaded")

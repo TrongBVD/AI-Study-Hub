@@ -1,8 +1,9 @@
 {
+  "name": "ai-study-hub",
+  "private": true,
   "scripts": {
-    "test:system": "node tools/system-smoke-test.mjs"
-  },
-  "dependencies": {
-    "react-router-dom": "^7.11.0"
+    "test:be": "npm test --prefix BE",
+    "lint:fe": "npm run lint --prefix FE",
+    "build:fe": "npm run build --prefix FE"
   }
 }

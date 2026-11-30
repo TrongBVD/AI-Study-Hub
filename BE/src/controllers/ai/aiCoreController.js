@@ -7,6 +7,13 @@ const {
   extractTextFromFile,
   splitTextIntoChunks,
 } = require("../../services/textExtractService");
+const { getTagsForDocument } = require("../../services/tagService");
+const {
+  extractExplicitDocumentMentions,
+  scoreChunksWithBm25,
+  scoreAndRouteDocuments,
+  tokenizeFolded,
+} = require("../../utils/chatFileSelection");
 
 const DAILY_AI_REQUEST_LIMIT = 30;
 const MAX_CHAT_QUESTION_LENGTH = 2000;
@@ -15,11 +22,45 @@ const MAX_SELECTED_CHAT_DOCUMENTS = 10;
 const MAX_LIBRARY_RAG_DOCUMENTS = 100;
 const RAG_RETRIEVAL_CONCURRENCY = 4;
 const MAX_RAG_CONTEXT_CHUNKS = 120;
+const MAX_RAG_CONTEXT_CHARS = 140000;
 const MAX_FLASHCARD_SOURCE_CHUNKS = 120;
 const MAX_GENERATED_FLASHCARDS = 20;
 const MAX_FLASHCARD_DOCUMENTS = 5;
 const USER_LIBRARY_STORAGE_LIMIT_BYTES = 50 * 1024 * 1024;
 const MAX_METADATA_DOCUMENT_DETAILS = 500;
+const DEFAULT_UNLIMITED_AI_USERNAMES = ["trongdev"];
+const DEFAULT_UNLIMITED_AI_USER_IDS = ["130b425a-4303-4c85-931c-5bb69fc7c8b8"];
+
+function parseConfiguredList(envValue, defaults = []) {
+  const configured = String(envValue || "")
+    .split(",")
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
+  return new Set([...defaults.map((d) => d.toLowerCase()), ...configured]);
+}
+
+function isUnlimitedAiUser(user, userId = null) {
+  const unlimitedUsernames = parseConfiguredList(
+    process.env.UNLIMITED_AI_USERNAMES,
+    DEFAULT_UNLIMITED_AI_USERNAMES,
+  );
+  const unlimitedUserIds = parseConfiguredList(
+    process.env.UNLIMITED_AI_USER_IDS,
+    DEFAULT_UNLIMITED_AI_USER_IDS,
+  );
+  const unlimitedEmails = parseConfiguredList(process.env.UNLIMITED_AI_EMAILS, []);
+
+  const username = String(user?.username || "").trim().toLowerCase();
+  if (username && unlimitedUsernames.has(username)) return true;
+
+  const effectiveId = String(user?.id || userId || "").trim().toLowerCase();
+  if (effectiveId && unlimitedUserIds.has(effectiveId)) return true;
+
+  const email = String(user?.email || "").trim().toLowerCase();
+  if (email && unlimitedEmails.has(email)) return true;
+
+  return false;
+}
 
 const {
   createEmbedding,
@@ -69,17 +110,46 @@ async function ensureDocumentChunks(document) {
           : "text/plain",
     });
 
-    const chunks = splitTextIntoChunks(extractedText);
+    let hierarchicalTags = null;
+    try {
+      hierarchicalTags = await getTagsForDocument(document.id);
+    } catch {
+      hierarchicalTags = null;
+    }
+
+    const chunks = splitTextIntoChunks(extractedText, {
+      documentTitle: document.title || null,
+      hierarchicalTags,
+    });
     if (chunks.length === 0) {
       return [];
     }
 
-    const chunkRows = chunks.map((chunk, index) => ({
-      document_id: document.id,
-      chunk_index: index,
-      content: chunk,
-      embedding: null,
-    }));
+    let embeddings = [];
+    try {
+      const batchResult = await createBatchEmbeddings(chunks, "document");
+      if (Array.isArray(batchResult)) {
+        embeddings = batchResult;
+      }
+    } catch (embeddingErr) {
+      console.warn(
+        `Auto-repair batch embedding warning for document ${document.id}:`,
+        embeddingErr.message,
+      );
+    }
+
+    const chunkRows = chunks.map((chunk, index) => {
+      const rawEmbedding = embeddings[index];
+      const vectorLiteral = Array.isArray(rawEmbedding)
+        ? toVectorLiteral(rawEmbedding) ?? null
+        : null;
+      return {
+        document_id: document.id,
+        chunk_index: index,
+        content: chunk,
+        embedding: vectorLiteral,
+      };
+    });
 
     await supabase.from("document_chunks").delete().eq("document_id", document.id);
     const { error: insertError } = await supabase.from("document_chunks").insert(chunkRows);
@@ -88,29 +158,6 @@ async function ensureDocumentChunks(document) {
       console.error("Auto-repair insert chunks error:", insertError);
       return [];
     }
-
-    const embeddings = await createBatchEmbeddings(chunks, "document");
-    const embeddingUpdates = embeddings
-      .map((embedding, index) => ({ embedding, index }))
-      .filter(({ embedding }) => Array.isArray(embedding));
-
-    await mapWithConcurrency(
-      embeddingUpdates,
-      RAG_RETRIEVAL_CONCURRENCY,
-      async ({ embedding, index }) => {
-        const { error: updateError } = await supabase
-          .from("document_chunks")
-          .update({ embedding: toVectorLiteral(embedding) })
-          .eq("document_id", document.id)
-          .eq("chunk_index", index);
-        if (updateError) {
-          console.warn(
-            `Auto-repair embedding update failed for document ${document.id}, chunk ${index}:`,
-            updateError.message,
-          );
-        }
-      },
-    );
 
     return chunkRows.map((r) => ({ chunk_index: r.chunk_index, content: r.content }));
   } catch (err) {
@@ -122,7 +169,9 @@ async function ensureDocumentChunks(document) {
 async function getAllowedDocument(documentId, userId) {
   const { data: document, error } = await supabase
     .from("documents")
-    .select("*")
+    .select(
+      "id, uploader_id, library_id, workspace_id, title, file_url, file_size_bytes, is_public, status, deleted_at, created_at",
+    )
     .eq("id", documentId)
     .is("deleted_at", null)
     .maybeSingle();
@@ -254,22 +303,24 @@ async function getLibrariesForDocuments(documents) {
   );
 }
 
-async function resolveChatDocuments(body, userId) {
+async function resolveChatDocuments(body, userId, options = {}) {
   const scope = normalizeChatScope(body);
+  const isUnlimited = Boolean(options.unlimited);
 
   if (scope === "LIBRARY") {
-    if (!body.libraryId) {
+    const targetLibraryId = body.libraryId || body.currentLibraryId;
+    if (!targetLibraryId) {
       const error = new Error("libraryId is required for library chat.");
       error.statusCode = 400;
       throw error;
     }
-    const documents = await getAccessibleLibraryDocuments(body.libraryId, userId);
+    const documents = await getAccessibleLibraryDocuments(targetLibraryId, userId);
     if (documents.length === 0) {
       const error = new Error("Library not found, empty, or unavailable to this account.");
       error.statusCode = 404;
       throw error;
     }
-    return { scope, documents, libraryId: body.libraryId };
+    return { scope, documents, libraryId: targetLibraryId };
   }
 
   const documentIds = uniqueDocumentIds(body.documentIds);
@@ -279,7 +330,7 @@ async function resolveChatDocuments(body, userId) {
     error.statusCode = 400;
     throw error;
   }
-  if (documentIds.length > MAX_SELECTED_CHAT_DOCUMENTS) {
+  if (!isUnlimited && documentIds.length > MAX_SELECTED_CHAT_DOCUMENTS) {
     const error = new Error(`You can select up to ${MAX_SELECTED_CHAT_DOCUMENTS} documents per question.`);
     error.statusCode = 400;
     throw error;
@@ -433,14 +484,231 @@ function selectRepresentativeChunks(chunks, limit) {
   return [...selectedIndexes].map((index) => safeChunks[index]);
 }
 
-async function retrieveChatChunks(question, documents, contentMode = "SEARCH") {
+async function batchLoadDocumentTags(documents) {
+  const tagsByDocId = new Map();
+  const docIds = (documents || []).map((d) => d.id).filter(Boolean);
+  if (docIds.length <= 1) return tagsByDocId;
+
+  try {
+    const { data, error } = await supabase
+      .from("document_tags")
+      .select(`
+        document_id,
+        l1:tags!document_tags_level_1_tag_id_fkey(name),
+        l2:tags!document_tags_level_2_tag_id_fkey(name),
+        l3:tags!document_tags_level_3_tag_id_fkey(name)
+      `)
+      .in("document_id", docIds);
+
+    if (!error && Array.isArray(data)) {
+      for (const row of data) {
+        tagsByDocId.set(String(row.document_id), {
+          level1: row.l1?.name || null,
+          level2: row.l2?.name || null,
+          level3: row.l3?.name || null,
+        });
+      }
+    }
+  } catch (err) {
+    console.warn("[Chat RAG] Could not batch-load document_tags:", err.message);
+  }
+
+  return tagsByDocId;
+}
+
+async function batchFetchNeighborChunks(anchorChunks) {
+  const neighborMap = new Map();
+  if (!Array.isArray(anchorChunks) || anchorChunks.length === 0) {
+    return neighborMap;
+  }
+
+  const wantedByDoc = new Map();
+  const existingKeys = new Set(
+    anchorChunks.map((c) => `${c.document_id}:${c.chunk_index}`),
+  );
+
+  for (const anchor of anchorChunks) {
+    if (!anchor.document_id || !Number.isInteger(Number(anchor.chunk_index))) {
+      continue;
+    }
+    const docId = String(anchor.document_id);
+    const idx = Number(anchor.chunk_index);
+    const set = wantedByDoc.get(docId) || new Set();
+    for (const neighborIdx of [idx - 1, idx + 1]) {
+      if (neighborIdx >= 0 && !existingKeys.has(`${docId}:${neighborIdx}`)) {
+        set.add(neighborIdx);
+      }
+    }
+    if (set.size > 0) wantedByDoc.set(docId, set);
+  }
+
+  if (wantedByDoc.size === 0) return neighborMap;
+
+  await mapWithConcurrency(
+    [...wantedByDoc.entries()],
+    RAG_RETRIEVAL_CONCURRENCY,
+    async ([docId, indexSet]) => {
+      try {
+        const { data, error } = await supabase
+          .from("document_chunks")
+          .select("chunk_index, content")
+          .eq("document_id", docId)
+          .in("chunk_index", [...indexSet]);
+
+        if (!error && Array.isArray(data)) {
+          for (const row of data) {
+            neighborMap.set(`${docId}:${row.chunk_index}`, row);
+          }
+        }
+      } catch {
+        // Non-blocking neighbor expansion
+      }
+    },
+  );
+
+  return neighborMap;
+}
+
+function packChunksWithBudget({
+  selectedDocuments,
+  chunksByDocId,
+  neighborMap,
+  isComparative,
+}) {
+  const docCount = selectedDocuments.length;
+  if (docCount === 0) return [];
+
+  const minAnchorsPerDoc = isComparative ? 2 : 1;
+  const chosenByDoc = new Map();
+  const usedKeys = new Set();
+  let totalChunks = 0;
+  let totalChars = 0;
+
+  const tryAddChunk = (docId, chunk) => {
+    const key = `${docId}:${chunk.chunk_index}`;
+    if (usedKeys.has(key)) return false;
+    const len = String(chunk.content || "").length + 120;
+    if (totalChunks >= MAX_RAG_CONTEXT_CHUNKS) return false;
+    if (totalChars > 0 && totalChars + len > MAX_RAG_CONTEXT_CHARS) return false;
+
+    usedKeys.add(key);
+    const list = chosenByDoc.get(docId) || [];
+    list.push(chunk);
+    chosenByDoc.set(docId, list);
+    totalChunks += 1;
+    totalChars += len;
+    return true;
+  };
+
+  // Pass 1: Reserve guaranteed anchors per retained document
+  for (let round = 0; round < minAnchorsPerDoc; round += 1) {
+    for (const doc of selectedDocuments) {
+      const docId = String(doc.id);
+      const candidates = chunksByDocId.get(docId) || [];
+      if (candidates[round]) {
+        tryAddChunk(docId, candidates[round]);
+      }
+    }
+  }
+
+  // Pass 2: Round-robin remaining chunks in comparative mode, or global rank order in focused mode
+  if (isComparative) {
+    const maxLen = Math.max(
+      0,
+      ...selectedDocuments.map((d) => (chunksByDocId.get(String(d.id)) || []).length),
+    );
+    for (let idx = minAnchorsPerDoc; idx < maxLen; idx += 1) {
+      for (const doc of selectedDocuments) {
+        const docId = String(doc.id);
+        const candidates = chunksByDocId.get(docId) || [];
+        if (candidates[idx]) {
+          tryAddChunk(docId, candidates[idx]);
+        }
+      }
+    }
+  } else {
+    const remaining = [];
+    for (const doc of selectedDocuments) {
+      const docId = String(doc.id);
+      const candidates = chunksByDocId.get(docId) || [];
+      for (let i = minAnchorsPerDoc; i < candidates.length; i += 1) {
+        remaining.push({ docId, chunk: candidates[i] });
+      }
+    }
+    remaining.sort(
+      (a, b) => Number(b.chunk.similarity ?? 0) - Number(a.chunk.similarity ?? 0),
+    );
+    for (const item of remaining) {
+      tryAddChunk(item.docId, item.chunk);
+    }
+  }
+
+  // Pass 3: Expand ±1 neighbors for top anchors while budget remains
+  if (neighborMap && neighborMap.size > 0) {
+    for (const doc of selectedDocuments) {
+      const docId = String(doc.id);
+      const anchors = (chosenByDoc.get(docId) || []).slice(0, 2);
+      for (const anchor of anchors) {
+        const idx = Number(anchor.chunk_index);
+        for (const neighborIdx of [idx - 1, idx + 1]) {
+          const neighbor = neighborMap.get(`${docId}:${neighborIdx}`);
+          if (!neighbor) continue;
+          tryAddChunk(docId, {
+            ...neighbor,
+            document_id: doc.id,
+            document_title: doc.title || "Untitled document",
+            similarity: Math.max(0, Number(anchor.similarity ?? 0) - 0.03),
+            isNeighborContext: true,
+          });
+        }
+      }
+    }
+  }
+
+  // Serialize in document priority order, with chunks within each document sorted in reading order
+  const packed = [];
+  for (const doc of selectedDocuments) {
+    const docId = String(doc.id);
+    const list = chosenByDoc.get(docId) || [];
+    list.sort((a, b) => Number(a.chunk_index ?? 0) - Number(b.chunk_index ?? 0));
+    packed.push(...list);
+  }
+
+  return packed;
+}
+
+async function retrieveChatChunks(
+  question,
+  documents,
+  contentMode = "SEARCH",
+  options = {},
+) {
+  const safeDocuments = Array.isArray(documents) ? documents : [];
+  if (safeDocuments.length === 0) return [];
+
+  const isExplicitSelection = options.isExplicitSelection !== false;
+
+  // Stage 1: Detect explicit filename/alias locks before SEARCH or OVERVIEW
+  const { lockedDocuments, topicalQuestion } = extractExplicitDocumentMentions(
+    question,
+    safeDocuments,
+  );
+
+  // Stage 2: OVERVIEW mode honors explicit file locks instead of diluting across all files
   if (contentMode === "OVERVIEW") {
+    const overviewDocs =
+      lockedDocuments.length > 0
+        ? lockedDocuments
+        : isExplicitSelection
+          ? safeDocuments
+          : safeDocuments.slice(0, 6);
+
     const perDocumentLimit = Math.max(
       1,
-      Math.floor(MAX_RAG_CONTEXT_CHUNKS / Math.max(1, documents.length)),
+      Math.floor(MAX_RAG_CONTEXT_CHUNKS / Math.max(1, overviewDocs.length)),
     );
     const overviewChunks = await mapWithConcurrency(
-      documents,
+      overviewDocs,
       RAG_RETRIEVAL_CONCURRENCY,
       async (document) =>
         selectRepresentativeChunks(
@@ -457,24 +725,76 @@ async function retrieveChatChunks(question, documents, contentMode = "SEARCH") {
     return overviewChunks.flat().slice(0, MAX_RAG_CONTEXT_CHUNKS);
   }
 
+  // Stage 3: Hybrid Multi-Document File Selection & Retrieval (Vector + BM25 + Title + Tags)
+  const effectiveQuery = String(topicalQuestion || question || "").trim();
+  const queryTokens = tokenizeFolded(effectiveQuery, { keepStopwords: false });
+
+  // If explicit filenames are locked (and not comparing with "other selected files"),
+  // narrow retrieval candidates directly to the locked set to avoid wasting RPCs on noise docs.
+  const mentionsOtherSelected =
+    /\b(other|all\s+selected)\b|c[aá]c\s+file\s+(?:kh[aá]c|c[oò]n\s+l[aạ]i|đ[aã]\s+ch[oọ]n)/iu.test(
+      String(question || ""),
+    );
+  const retrievalDocs =
+    lockedDocuments.length > 0 && !mentionsOtherSelected
+      ? lockedDocuments
+      : safeDocuments;
+
+  const tagsByDocId =
+    retrievalDocs.length > 1
+      ? await batchLoadDocumentTags(retrievalDocs)
+      : new Map();
+
   let vectorLiteral = null;
   try {
-    const questionEmbedding = await createEmbedding(question, "query");
+    const questionEmbedding = await createEmbedding(effectiveQuery, "query");
     vectorLiteral = toVectorLiteral(questionEmbedding);
   } catch (embErr) {
     console.warn("[Chat RAG] Question embedding skipped/fallback:", embErr.message);
   }
 
-  const chunksByDocument = await mapWithConcurrency(
-    documents,
+  const matchCount = Math.min(
+    16,
+    Math.max(8, Math.floor(MAX_RAG_CONTEXT_CHUNKS / Math.max(1, retrievalDocs.length))),
+  );
+
+  // Batch vector retrieval in a single RPC round-trip when querying multiple documents
+  const preloadedVectorByDocId = new Map();
+  if (vectorLiteral && retrievalDocs.length > 1 && typeof supabase.rpc === "function") {
+    try {
+      const { data: batchData, error: batchError } = await supabase.rpc(
+        "match_documents_chunks",
+        {
+          match_document_ids: retrievalDocs.map((d) => d.id),
+          query_embedding: vectorLiteral,
+          match_count_per_doc: Math.min(12, matchCount),
+        },
+      );
+      if (!batchError && Array.isArray(batchData) && batchData.length > 0) {
+        for (const chunk of batchData) {
+          const docId = String(chunk.document_id);
+          const list = preloadedVectorByDocId.get(docId) || [];
+          list.push(chunk);
+          preloadedVectorByDocId.set(docId, list);
+        }
+      }
+    } catch (batchErr) {
+      console.warn("[Chat RAG] Batch vector RPC fallback to per-document:", batchErr.message);
+    }
+  }
+
+  const vectorHitsByDocId = new Map();
+  const lexicalHitsByDocId = new Map();
+  const mergedChunksByDocId = new Map();
+
+  await mapWithConcurrency(
+    retrievalDocs,
     RAG_RETRIEVAL_CONCURRENCY,
     async (document) => {
-        const matchCount = Math.min(
-    20,
-    Math.max(12, Math.floor(MAX_RAG_CONTEXT_CHUNKS / documents.length))
-  );
-      let chunks = [];
-      if (vectorLiteral) {
+      const docKey = String(document.id);
+      let vectorChunks = preloadedVectorByDocId.get(docKey) || [];
+
+      if (vectorChunks.length === 0 && vectorLiteral) {
         try {
           const { data, error } = await supabase.rpc("match_document_chunks", {
             match_document_id: document.id,
@@ -482,49 +802,172 @@ async function retrieveChatChunks(question, documents, contentMode = "SEARCH") {
             match_count: matchCount,
           });
           if (error) throw error;
-          chunks = Array.isArray(data) ? data : [];
+          vectorChunks = Array.isArray(data) ? data : [];
         } catch (error) {
-          console.warn(`Could not retrieve vector chunks for document ${document.id}:`, error.message);
+          console.warn(
+            `Could not retrieve vector chunks for document ${document.id}:`,
+            error.message,
+          );
         }
       }
 
-      if (chunks.length === 0) {
-        chunks = (await ensureDocumentChunks(document)).slice(0, matchCount);
+      // Retrieve lexical BM25 candidates independently:
+      // - Always when vectorChunks is empty (auto-repair / NULL embeddings)
+      // - For multi-doc queries so BM25 participates in document scoring & catches NULL-vector chunks
+      let lexicalSourceChunks = [];
+      if (vectorChunks.length === 0) {
+        lexicalSourceChunks = await ensureDocumentChunks(document);
+      } else if (retrievalDocs.length > 1) {
+        try {
+          const { data: allRows, error: rowsErr } = await supabase
+            .from("document_chunks")
+            .select("chunk_index, content")
+            .eq("document_id", document.id);
+          if (!rowsErr && Array.isArray(allRows)) {
+            lexicalSourceChunks = allRows;
+          }
+        } catch {
+          lexicalSourceChunks = [];
+        }
+      } else {
+        // Single-doc fast path: also check if any NULL-embedding rows exist for lexical recall
+        try {
+          const { data: nullEmbRows, error: nullErr } = await supabase
+            .from("document_chunks")
+            .select("chunk_index, content")
+            .eq("document_id", document.id)
+            .is("embedding", null);
+          if (!nullErr && Array.isArray(nullEmbRows) && nullEmbRows.length > 0) {
+            lexicalSourceChunks = [...vectorChunks, ...nullEmbRows];
+          } else {
+            lexicalSourceChunks = vectorChunks;
+          }
+        } catch {
+          lexicalSourceChunks = vectorChunks;
+        }
       }
 
-      return chunks.map((chunk) => ({
+      const bm25Scored = scoreChunksWithBm25(queryTokens, lexicalSourceChunks);
+      const bm25ByIndex = new Map(
+        bm25Scored.map((entry) => [Number(entry.chunk.chunk_index), entry.lexicalScore]),
+      );
+
+      const topLexicalHits = [...bm25Scored]
+        .filter((entry) => entry.lexicalScore > 0 || vectorChunks.length === 0)
+        .sort((a, b) => {
+          const diff = b.lexicalScore - a.lexicalScore;
+          if (Math.abs(diff) > 1e-6) return diff;
+          return Number(a.chunk.chunk_index || 0) - Number(b.chunk.chunk_index || 0);
+        })
+        .slice(0, Math.max(6, Math.min(12, matchCount)))
+        .map((entry) => ({
+          ...entry.chunk,
+          lexicalScore: entry.lexicalScore,
+        }));
+
+      const normalizedVectorHits = vectorChunks.map((chunk) => ({
         ...chunk,
-        document_id: document.id,
-        document_title: document.title || "Untitled document",
+        vectorSimilarity: Math.max(0, Math.min(1, Number(chunk.similarity ?? 0))),
       }));
+
+      vectorHitsByDocId.set(docKey, normalizedVectorHits);
+      lexicalHitsByDocId.set(docKey, topLexicalHits);
+
+      // Union vector hits and lexical hits by chunk_index and score with 0.60*V + 0.40*L
+      const unionByIndex = new Map();
+      for (const chunk of normalizedVectorHits) {
+        const idx = Number(chunk.chunk_index);
+        const lex = bm25ByIndex.get(idx) ?? 0;
+        const combined = 0.6 * chunk.vectorSimilarity + 0.4 * lex;
+        unionByIndex.set(idx, {
+          ...chunk,
+          document_id: document.id,
+          document_title: document.title || "Untitled document",
+          similarity: combined,
+          vectorSimilarity: chunk.vectorSimilarity,
+          lexicalScore: lex,
+        });
+      }
+
+      for (const lexHit of topLexicalHits) {
+        const idx = Number(lexHit.chunk_index);
+        if (unionByIndex.has(idx)) continue;
+        unionByIndex.set(idx, {
+          ...lexHit,
+          document_id: document.id,
+          document_title: document.title || "Untitled document",
+          similarity: lexHit.lexicalScore,
+          vectorSimilarity: null,
+          lexicalScore: lexHit.lexicalScore,
+        });
+      }
+
+      const rankedDocChunks = [...unionByIndex.values()].sort((a, b) => {
+        const diff = Number(b.similarity ?? 0) - Number(a.similarity ?? 0);
+        if (Math.abs(diff) > 1e-6) return diff;
+        return Number(a.chunk_index ?? 0) - Number(b.chunk_index ?? 0);
+      });
+
+      mergedChunksByDocId.set(docKey, rankedDocChunks);
     },
   );
 
-  return chunksByDocument
-    .flat()
-    .sort((left, right) => Number(right.similarity || 0) - Number(left.similarity || 0))
-    .slice(0, MAX_RAG_CONTEXT_CHUNKS);
+  // Stage 4: Score and prune/balance documents using D = 0.25*T + 0.20*H + 0.35*V + 0.20*L
+  const routing = scoreAndRouteDocuments({
+    question,
+    topicalQuestion: effectiveQuery,
+    candidateDocuments: retrievalDocs,
+    tagsByDocId,
+    vectorHitsByDocId,
+    lexicalHitsByDocId,
+    lockedDocuments,
+    contentMode,
+    isExplicitSelection,
+  });
+
+  const retainedDocs = routing.selectedDocuments;
+  if (retainedDocs.length === 0) return [];
+
+  // Stage 5: Batch-fetch ±1 neighbor chunks for top search anchors of retained documents
+  const topAnchors = [];
+  for (const doc of retainedDocs) {
+    const docChunks = mergedChunksByDocId.get(String(doc.id)) || [];
+    topAnchors.push(...docChunks.slice(0, 2));
+  }
+  const neighborMap =
+    topAnchors.length > 0 && retrievalDocs.length >= 1
+      ? await batchFetchNeighborChunks(topAnchors)
+      : new Map();
+
+  // Stage 6: Pack final evidence within character & chunk ceilings
+  return packChunksWithBudget({
+    selectedDocuments: retainedDocs,
+    chunksByDocId: mergedChunksByDocId,
+    neighborMap,
+    isComparative: routing.isComparative,
+  });
 }
 
-async function increaseChatUsage(userId, estimatedTokens = 1250) {
+async function increaseChatUsage(userId, estimatedTokens = 1250, user = null) {
   if (
     userId === "guest" ||
     userId === "00000000-0000-0000-0000-000000000000"
   ) {
     return;
   }
+  const unlimited = isUnlimitedAiUser(user, userId);
   const today = new Date().toISOString().slice(0, 10);
 
   const { data: existing, error: selectError } = await supabase
     .from("ai_usage_logs")
-    .select("*")
+    .select("id, chat_count, tokens_consumed")
     .eq("user_id", userId)
     .eq("usage_date", today)
     .maybeSingle();
 
   if (selectError) throw selectError;
 
-  if (existing && existing.chat_count >= DAILY_AI_REQUEST_LIMIT) {
+  if (!unlimited && existing && existing.chat_count >= DAILY_AI_REQUEST_LIMIT) {
     const error = new Error("Daily AI chatbot quota exceeded.");
     error.statusCode = 429;
     throw error;
@@ -555,11 +998,14 @@ async function increaseChatUsage(userId, estimatedTokens = 1250) {
   if (insertError) throw insertError;
 }
 
-async function ensureChatQuotaAvailable(userId) {
+async function ensureChatQuotaAvailable(userId, user = null) {
   if (
     userId === "guest" ||
-    userId === "00000000-0000-0000-0000-000000000000"
-  ) return;
+    userId === "00000000-0000-0000-0000-000000000000" ||
+    isUnlimitedAiUser(user, userId)
+  ) {
+    return;
+  }
   const today = new Date().toISOString().slice(0, 10);
   const { data: existing, error } = await supabase
     .from("ai_usage_logs")
@@ -758,11 +1204,13 @@ exports.getAiSummary = async (req, res) => {
           chatLimit,
           chatsUsed: 0,
           chatsRemaining: chatLimit,
+          isUnlimited: false,
           tokensConsumed: 0,
         },
       });
     }
 
+    const unlimited = isUnlimitedAiUser(req.user, req.user.id);
     const today = new Date().toISOString().slice(0, 10);
     const { data: usage, error } = await supabase
       .from("ai_usage_logs")
@@ -774,13 +1222,29 @@ exports.getAiSummary = async (req, res) => {
     if (error) throw error;
 
     const chatsUsed = Math.max(0, Number(usage?.chat_count || 0));
+    const tokensConsumed = Math.max(0, Number(usage?.tokens_consumed || 0));
+
+    if (unlimited) {
+      return res.status(200).json({
+        status: "success",
+        data: {
+          chatLimit: null,
+          chatsUsed,
+          chatsRemaining: null,
+          isUnlimited: true,
+          tokensConsumed,
+        },
+      });
+    }
+
     return res.status(200).json({
       status: "success",
       data: {
         chatLimit: DAILY_AI_REQUEST_LIMIT,
         chatsUsed,
         chatsRemaining: Math.max(0, DAILY_AI_REQUEST_LIMIT - chatsUsed),
-        tokensConsumed: Math.max(0, Number(usage?.tokens_consumed || 0)),
+        isUnlimited: false,
+        tokensConsumed,
       },
     });
   } catch (error) {
@@ -795,17 +1259,20 @@ exports.getAiSummary = async (req, res) => {
 exports.chatWithDocument = async (req, res) => {
   try {
     const userId = req.user.id;
+    const unlimitedUser = isUnlimitedAiUser(req.user, userId);
     const { question } = req.body;
-    // Keep older clients working while the UI migrates from one documentId to
-    // the multi-document documentIds payload.
+    // Accept documentIds, legacy selectedDocIds (WorkspaceAiChat), then legacy documentId.
+    const normalizedDocumentIds =
+      Array.isArray(req.body.documentIds) && uniqueDocumentIds(req.body.documentIds).length > 0
+        ? uniqueDocumentIds(req.body.documentIds)
+        : Array.isArray(req.body.selectedDocIds) && uniqueDocumentIds(req.body.selectedDocIds).length > 0
+          ? uniqueDocumentIds(req.body.selectedDocIds)
+          : req.body.documentId
+            ? uniqueDocumentIds([req.body.documentId])
+            : [];
     const chatBody = {
       ...req.body,
-      documentIds:
-        uniqueDocumentIds(req.body.documentIds).length > 0
-          ? req.body.documentIds
-          : req.body.documentId
-            ? [req.body.documentId]
-            : [],
+      documentIds: normalizedDocumentIds,
     };
 
     if (!question || !String(question).trim()) {
@@ -814,7 +1281,7 @@ exports.chatWithDocument = async (req, res) => {
         message: "question is required.",
       });
     }
-    if (String(question).trim().length > MAX_CHAT_QUESTION_LENGTH) {
+    if (!unlimitedUser && String(question).trim().length > MAX_CHAT_QUESTION_LENGTH) {
       return res.status(400).json({
         status: "error",
         message: `Question must be ${MAX_CHAT_QUESTION_LENGTH.toLocaleString("en-US")} characters or fewer.`,
@@ -829,13 +1296,56 @@ exports.chatWithDocument = async (req, res) => {
     let intentRoute;
 
     if (metadataWithoutDocumentsCandidate) {
-      await ensureChatQuotaAvailable(userId);
-      intentRoute = await classifyChatQuestion(question);
-      resolvedScope = { scope: "SELECTED", documents: [], libraryId: null };
+      await ensureChatQuotaAvailable(userId, req.user);
+      intentRoute = await classifyChatQuestion(question, {
+        hasDocuments: Boolean(req.body.currentLibraryId),
+      });
+      resolvedScope = {
+        scope: "SELECTED",
+        documents: [],
+        libraryId: req.body.currentLibraryId || null,
+        autoSelectedFromLibrary: false,
+      };
     } else {
-      resolvedScope = await resolveChatDocuments(chatBody, userId);
-      await ensureChatQuotaAvailable(userId);
-      intentRoute = await classifyChatQuestion(question);
+      resolvedScope = await resolveChatDocuments(chatBody, userId, {
+        unlimited: unlimitedUser,
+      });
+      await ensureChatQuotaAvailable(userId, req.user);
+      intentRoute = await classifyChatQuestion(question, {
+        hasDocuments: resolvedScope.documents.length > 0,
+      });
+    }
+
+    // Mode B: When user asks a content/mixed question inside an open library without manually
+    // ticking checkboxes, automatically search accessible approved files in that library.
+    if (
+      resolvedScope.documents.length === 0 &&
+      ["CONTENT", "MIXED"].includes(intentRoute.intent) &&
+      req.body.currentLibraryId
+    ) {
+      await getAccessibleLibraryMetadata(req.body.currentLibraryId, userId);
+      const libraryDocs = await getAccessibleLibraryDocuments(
+        req.body.currentLibraryId,
+        userId,
+      );
+      const approvedLibraryDocs = libraryDocs.filter(
+        (doc) => String(doc.status || "").toUpperCase() === "APPROVED",
+      );
+      if (approvedLibraryDocs.length > 0) {
+        resolvedScope = {
+          scope: "LIBRARY",
+          documents: approvedLibraryDocs,
+          libraryId: req.body.currentLibraryId,
+          autoSelectedFromLibrary: true,
+        };
+      } else if (libraryDocs.length > 0) {
+        return res.status(409).json({
+          status: "error",
+          code: "DOCUMENT_NOT_READY",
+          message:
+            "Documents in this library are still being processed and cannot be used for AI Chat yet.",
+        });
+      }
     }
 
     if (
@@ -855,7 +1365,7 @@ exports.chatWithDocument = async (req, res) => {
       );
       const canAutoGenerate =
         documents.length > 0 &&
-        documents.length <= MAX_FLASHCARD_DOCUMENTS &&
+        (unlimitedUser || documents.length <= MAX_FLASHCARD_DOCUMENTS) &&
         approvedDocuments.length === documents.length;
 
       return res.status(200).json({
@@ -962,7 +1472,12 @@ exports.chatWithDocument = async (req, res) => {
     }
     const ragDocuments = documents.filter((document) => document.status === "APPROVED");
 
-    if (!isMetadataOnly && !isGeneralQuestion && ragDocuments.length > MAX_LIBRARY_RAG_DOCUMENTS) {
+    if (
+      !unlimitedUser &&
+      !isMetadataOnly &&
+      !isGeneralQuestion &&
+      ragDocuments.length > MAX_LIBRARY_RAG_DOCUMENTS
+    ) {
       return res.status(400).json({
         status: "error",
         message: `This library has too many documents for one content question. Select up to ${MAX_SELECTED_CHAT_DOCUMENTS} documents instead.`,
@@ -975,6 +1490,10 @@ exports.chatWithDocument = async (req, res) => {
           question,
           ragDocuments,
           intentRoute.contentMode,
+          {
+            isExplicitSelection:
+              !resolvedScope.autoSelectedFromLibrary && scope === "SELECTED",
+          },
         );
 
     if (
@@ -1002,7 +1521,9 @@ exports.chatWithDocument = async (req, res) => {
         ]
       : matchedChunks;
     const answer = isGeneralQuestion
-      ? await answerGeneralQuestion(question)
+      ? await answerGeneralQuestion(question, {
+          hasDocuments: documents.length > 0,
+        })
       : isMetadataOnly
         ? await answerMetadataWithContext(question, metadataSnapshot)
         : await answerWithContext(question, groundedChunks);
@@ -1011,7 +1532,7 @@ exports.chatWithDocument = async (req, res) => {
     // Do not charge usage or persist a reply after the client disconnects.
     if (req.aborted || res.destroyed) return;
 
-    await increaseChatUsage(userId);
+    await increaseChatUsage(userId, 1250, req.user);
     let chatHistory = null;
     const primaryDocumentId = documents[0]?.id || null;
     if (!isGuestUser(req.user)) {
@@ -1046,7 +1567,10 @@ exports.chatWithDocument = async (req, res) => {
           document_id: chunk.document_id,
           document_title: chunk.document_title,
           chunk_index: chunk.chunk_index,
-          similarity: chunk.similarity || 1,
+          similarity: chunk.similarity ?? 0,
+          content: String(chunk.content || "")
+            .replace(/^\[(?:Tài liệu|Source):[^\]]+\]\s*\n?/i, "")
+            .trim(),
         })),
         chatHistory,
       },
@@ -1064,6 +1588,7 @@ exports.chatWithDocument = async (req, res) => {
 exports.generateFlashcards = async (req, res) => {
   try {
     const userId = req.user.id;
+    const unlimitedUser = isUnlimitedAiUser(req.user, userId);
     const legacyDocumentId = req.params.documentId;
     const requestedDocumentIds = uniqueDocumentIds([
       ...(Array.isArray(req.body?.documentIds) ? req.body.documentIds : []),
@@ -1076,7 +1601,7 @@ exports.generateFlashcards = async (req, res) => {
         message: "Select at least one document for flashcard generation.",
       });
     }
-    if (requestedDocumentIds.length > MAX_FLASHCARD_DOCUMENTS) {
+    if (!unlimitedUser && requestedDocumentIds.length > MAX_FLASHCARD_DOCUMENTS) {
       return res.status(400).json({
         status: "error",
         message: `Select up to ${MAX_FLASHCARD_DOCUMENTS} documents per flashcard set.`,
@@ -1116,7 +1641,7 @@ exports.generateFlashcards = async (req, res) => {
       });
     }
 
-    await ensureChatQuotaAvailable(userId);
+    await ensureChatQuotaAvailable(userId, req.user);
 
     const chunksPerDocument = Math.max(
       1,
@@ -1219,7 +1744,7 @@ exports.generateFlashcards = async (req, res) => {
     }
     const cardsList = Array.isArray(result.data) ? result.data : rows;
 
-    await increaseChatUsage(userId);
+    await increaseChatUsage(userId, 1250, req.user);
 
     if (cardsList.length > 0) {
       await createActivityLog({
@@ -1231,7 +1756,7 @@ exports.generateFlashcards = async (req, res) => {
           cardCount: cardsList.length,
           flashcardSetId: flashcardSet.id,
           documentIds: requestedDocumentIds,
-          dailyLimit: DAILY_AI_REQUEST_LIMIT,
+          dailyLimit: unlimitedUser ? null : DAILY_AI_REQUEST_LIMIT,
         },
         request: req,
         details: `Generated ${cardsList.length} flashcard(s) from ${documents.length} document(s).`,
@@ -1244,7 +1769,8 @@ exports.generateFlashcards = async (req, res) => {
       flashcardSet,
       documentIds: requestedDocumentIds,
       quota: {
-        dailyLimit: DAILY_AI_REQUEST_LIMIT,
+        dailyLimit: unlimitedUser ? null : DAILY_AI_REQUEST_LIMIT,
+        isUnlimited: unlimitedUser,
       },
     });
   } catch (error) {

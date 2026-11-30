@@ -98,10 +98,13 @@ CREATE TABLE IF NOT EXISTS public.documents (
   tagging_error TEXT,
   tagging_status TEXT NOT NULL DEFAULT 'COMPLETED',
   tagging_updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  replacement_document_ids JSONB NOT NULL DEFAULT '[]'::jsonb
+  replacement_document_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+  CONSTRAINT documents_status_check CHECK (
+    status::text = ANY (ARRAY['PENDING', 'APPROVED', 'REJECTED', 'FLAGGED', 'DELETED', 'PENDING_RETRY']::text[])
+  )
 );
 
--- Document Chunks with Vector Embeddings (768 dimensions for Gemini text-embedding-004)
+-- Document Chunks with Vector Embeddings (768 dimensions for Gemini embedding models)
 CREATE TABLE IF NOT EXISTS public.document_chunks (
   id UUID NOT NULL DEFAULT gen_random_uuid() PRIMARY KEY,
   document_id UUID NOT NULL REFERENCES public.documents(id) ON DELETE CASCADE,
@@ -110,8 +113,6 @@ CREATE TABLE IF NOT EXISTS public.document_chunks (
   embedding vector(768),
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
-
-CREATE INDEX IF NOT EXISTS document_chunks_document_id_idx ON public.document_chunks(document_id);
 
 -- AI Summaries
 CREATE TABLE IF NOT EXISTS public.ai_summaries (
@@ -276,39 +277,119 @@ CREATE TABLE IF NOT EXISTS public.library_downloads (
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 3. Disable Row Level Security (RLS) & Grant All Permissions
-ALTER TABLE public.profiles DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.otp_tokens DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.libraries DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.documents DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.document_chunks DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.ai_summaries DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.chat_conversations DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.chat_messages DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.workspaces DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.workspace_members DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.workspace_messages DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.activity_logs DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.ai_usage_logs DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.daily_quota_usage DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.system_issue_reports DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.flashcards DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.flashcard_sets DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.tags DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.document_tags DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.library_stars DISABLE ROW LEVEL SECURITY;
-ALTER TABLE public.library_downloads DISABLE ROW LEVEL SECURITY;
+-- 3. Covering B-Tree & Partial Indexes
+CREATE INDEX IF NOT EXISTS idx_document_chunks_doc_chunk
+  ON public.document_chunks (document_id, chunk_index);
 
-GRANT ALL ON ALL TABLES IN SCHEMA public TO postgres, anon, authenticated, service_role;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO postgres, anon, authenticated, service_role;
-GRANT ALL ON ALL ROUTINES IN SCHEMA public TO postgres, anon, authenticated, service_role;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO postgres, anon, authenticated, service_role;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO postgres, anon, authenticated, service_role;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON ROUTINES TO postgres, anon, authenticated, service_role;
+CREATE INDEX IF NOT EXISTS idx_documents_uploader_created
+  ON public.documents (uploader_id, created_at DESC)
+  WHERE deleted_at IS NULL;
 
--- 4. Stored RPC Functions
+CREATE INDEX IF NOT EXISTS idx_documents_library_created
+  ON public.documents (library_id, created_at DESC)
+  WHERE deleted_at IS NULL;
 
--- Vector Cosine Similarity Search Procedure
+CREATE INDEX IF NOT EXISTS idx_documents_workspace_created
+  ON public.documents (workspace_id, status, created_at DESC)
+  WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_documents_reviewed_by_admin
+  ON public.documents (reviewed_by_admin_id)
+  WHERE reviewed_by_admin_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_libraries_user_created
+  ON public.libraries (user_id, created_at DESC)
+  WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_libraries_public_created
+  ON public.libraries (is_public, created_at DESC)
+  WHERE deleted_at IS NULL AND is_public = true;
+
+CREATE INDEX IF NOT EXISTS idx_chat_conversations_user_updated
+  ON public.chat_conversations (user_id, updated_at DESC)
+  WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_chat_conversations_document_id
+  ON public.chat_conversations (document_id)
+  WHERE document_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_conversation_created
+  ON public.chat_messages (conversation_id, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_workspaces_created_by
+  ON public.workspaces (created_by)
+  WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_workspace_members_user_joined
+  ON public.workspace_members (user_id, joined_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_workspace_messages_ws_created
+  ON public.workspace_messages (workspace_id, created_at ASC)
+  WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_workspace_messages_sender_id
+  ON public.workspace_messages (sender_id);
+
+CREATE INDEX IF NOT EXISTS idx_activity_logs_user_created
+  ON public.activity_logs (user_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_activity_logs_admin_created
+  ON public.activity_logs (admin_id, created_at DESC)
+  WHERE admin_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_usage_logs_user_date
+  ON public.ai_usage_logs (user_id, usage_date);
+
+CREATE INDEX IF NOT EXISTS idx_otp_tokens_email_expires
+  ON public.otp_tokens (email, expires_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_flashcard_sets_workspace_created
+  ON public.flashcard_sets (workspace_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_ai_summaries_document_id
+  ON public.ai_summaries (document_id);
+
+CREATE INDEX IF NOT EXISTS idx_tags_parent_id
+  ON public.tags (parent_id);
+
+CREATE INDEX IF NOT EXISTS idx_issue_reports_reporter_created
+  ON public.system_issue_reports (reporter_user_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_issue_reports_handler_id
+  ON public.system_issue_reports (handled_by_admin_id)
+  WHERE handled_by_admin_id IS NOT NULL;
+
+-- 4. Enable Row Level Security (RLS) & Restrict Direct PostgREST Access to service_role
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.otp_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.libraries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.document_chunks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.ai_summaries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.chat_conversations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.chat_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.workspaces ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.workspace_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.workspace_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.activity_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.ai_usage_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_quota_usage ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.system_issue_reports ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.flashcards ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.flashcard_sets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.tags ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.document_tags ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.library_stars ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.library_downloads ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO postgres, service_role;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO postgres, service_role;
+GRANT ALL ON ALL ROUTINES IN SCHEMA public TO postgres, service_role;
+
+-- 5. Stored RPC Functions
+
+-- Vector Cosine Similarity Search Procedure (Single Document)
 CREATE OR REPLACE FUNCTION public.match_document_chunks(
   match_document_id UUID,
   query_embedding vector(768),
@@ -322,6 +403,8 @@ RETURNS TABLE (
   similarity FLOAT
 )
 LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
 AS $$
 BEGIN
   RETURN QUERY
@@ -333,6 +416,40 @@ BEGIN
     1 - (dc.embedding <=> query_embedding) AS similarity
   FROM public.document_chunks dc
   WHERE dc.document_id = match_document_id
+    AND dc.embedding IS NOT NULL
+  ORDER BY dc.embedding <=> query_embedding
+  LIMIT match_count;
+END;
+$$;
+
+-- Vector Cosine Similarity Search Procedure (Multi-Document Batch)
+CREATE OR REPLACE FUNCTION public.match_documents_chunks(
+  match_document_ids UUID[],
+  query_embedding vector(768),
+  match_count INT DEFAULT 18
+)
+RETURNS TABLE (
+  id UUID,
+  document_id UUID,
+  chunk_index INT,
+  content TEXT,
+  similarity FLOAT
+)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+BEGIN
+  RETURN QUERY
+  SELECT
+    dc.id,
+    dc.document_id,
+    dc.chunk_index,
+    dc.content,
+    1 - (dc.embedding <=> query_embedding) AS similarity
+  FROM public.document_chunks dc
+  WHERE dc.document_id = ANY(match_document_ids)
+    AND dc.embedding IS NOT NULL
   ORDER BY dc.embedding <=> query_embedding
   LIMIT match_count;
 END;
@@ -404,12 +521,154 @@ BEGIN
 END;
 $$;
 
--- Grant EXECUTE Permissions on Functions
-GRANT EXECUTE ON FUNCTION public.match_document_chunks TO service_role, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.delete_owned_library TO service_role, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.admin_hard_delete_workspace TO service_role, anon, authenticated;
+-- Transactional Workspace Ownership Transfer
+CREATE OR REPLACE FUNCTION public.transfer_workspace_ownership(
+  p_workspace_id UUID,
+  p_current_owner_id UUID,
+  p_new_owner_id UUID
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+BEGIN
+  IF p_current_owner_id = p_new_owner_id THEN
+    RAISE EXCEPTION 'CANNOT_TRANSFER_TO_SELF';
+  END IF;
 
--- 5. Seed Comprehensive Level 1 Subject Tags
+  IF NOT EXISTS (
+    SELECT 1 FROM public.workspace_members
+    WHERE workspace_id = p_workspace_id
+      AND user_id = p_current_owner_id
+      AND role = 'owner'
+    FOR UPDATE
+  ) THEN
+    RAISE EXCEPTION 'OWNER_REQUIRED';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM public.workspace_members
+    WHERE workspace_id = p_workspace_id
+      AND user_id = p_new_owner_id
+    FOR UPDATE
+  ) THEN
+    RAISE EXCEPTION 'TARGET_MEMBER_NOT_FOUND';
+  END IF;
+
+  UPDATE public.workspace_members
+  SET role = 'member'
+  WHERE workspace_id = p_workspace_id AND user_id = p_current_owner_id;
+
+  UPDATE public.workspace_members
+  SET role = 'owner'
+  WHERE workspace_id = p_workspace_id AND user_id = p_new_owner_id;
+
+  UPDATE public.workspaces
+  SET created_by = p_new_owner_id
+  WHERE id = p_workspace_id;
+END;
+$$;
+
+-- Atomic Daily Quota Usage Increment
+CREATE OR REPLACE FUNCTION public.increment_daily_quota_usage(
+  p_user_id UUID,
+  p_usage_date DATE,
+  p_bytes_uploaded BIGINT DEFAULT 0,
+  p_bytes_downloaded BIGINT DEFAULT 0
+)
+RETURNS public.daily_quota_usage
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+DECLARE
+  v_row public.daily_quota_usage;
+BEGIN
+  INSERT INTO public.daily_quota_usage (
+    user_id,
+    usage_date,
+    bytes_uploaded,
+    bytes_downloaded
+  )
+  VALUES (
+    p_user_id,
+    p_usage_date,
+    GREATEST(0, COALESCE(p_bytes_uploaded, 0)),
+    GREATEST(0, COALESCE(p_bytes_downloaded, 0))
+  )
+  ON CONFLICT (user_id, usage_date) DO UPDATE
+  SET
+    bytes_uploaded = GREATEST(0, COALESCE(public.daily_quota_usage.bytes_uploaded, 0) + COALESCE(p_bytes_uploaded, 0)),
+    bytes_downloaded = GREATEST(0, COALESCE(public.daily_quota_usage.bytes_downloaded, 0) + COALESCE(p_bytes_downloaded, 0)),
+    updated_at = NOW()
+  RETURNING * INTO v_row;
+
+  RETURN v_row;
+END;
+$$;
+
+-- Atomic AI Usage Log Increment
+CREATE OR REPLACE FUNCTION public.increment_ai_usage_log(
+  p_user_id UUID,
+  p_usage_date DATE,
+  p_chat_delta INT DEFAULT 1,
+  p_tokens_delta INT DEFAULT 0
+)
+RETURNS public.ai_usage_logs
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+DECLARE
+  v_row public.ai_usage_logs;
+BEGIN
+  INSERT INTO public.ai_usage_logs (
+    user_id,
+    usage_date,
+    chat_count,
+    tokens_consumed
+  )
+  VALUES (
+    p_user_id,
+    p_usage_date,
+    GREATEST(0, COALESCE(p_chat_delta, 0)),
+    GREATEST(0, COALESCE(p_tokens_delta, 0))
+  )
+  ON CONFLICT (user_id, usage_date) DO UPDATE
+  SET
+    chat_count = GREATEST(0, COALESCE(public.ai_usage_logs.chat_count, 0) + COALESCE(p_chat_delta, 0)),
+    tokens_consumed = GREATEST(0, COALESCE(public.ai_usage_logs.tokens_consumed, 0) + COALESCE(p_tokens_delta, 0))
+  RETURNING * INTO v_row;
+
+  RETURN v_row;
+END;
+$$;
+
+-- Distinct AI-Ready Document Check
+CREATE OR REPLACE FUNCTION public.get_ai_ready_document_ids(p_document_ids UUID[])
+RETURNS TABLE (document_id UUID)
+LANGUAGE sql
+STABLE
+SECURITY INVOKER
+SET search_path = public
+AS $$
+  SELECT DISTINCT dc.document_id
+  FROM public.document_chunks dc
+  WHERE dc.document_id = ANY(p_document_ids);
+$$;
+
+-- Grant EXECUTE Permissions on Functions to service_role
+GRANT EXECUTE ON FUNCTION public.match_document_chunks(UUID, vector, INT) TO service_role;
+GRANT EXECUTE ON FUNCTION public.match_documents_chunks(UUID[], vector, INT) TO service_role;
+GRANT EXECUTE ON FUNCTION public.delete_owned_library(UUID, UUID) TO service_role;
+GRANT EXECUTE ON FUNCTION public.admin_hard_delete_workspace(UUID) TO service_role;
+GRANT EXECUTE ON FUNCTION public.transfer_workspace_ownership(UUID, UUID, UUID) TO service_role;
+GRANT EXECUTE ON FUNCTION public.increment_daily_quota_usage(UUID, DATE, BIGINT, BIGINT) TO service_role;
+GRANT EXECUTE ON FUNCTION public.increment_ai_usage_log(UUID, DATE, INT, INT) TO service_role;
+GRANT EXECUTE ON FUNCTION public.get_ai_ready_document_ids(UUID[]) TO service_role;
+
+-- 6. Seed Comprehensive Level 1 Subject Tags
 INSERT INTO public.tags (name, level) VALUES
   ('Physics', 1),
   ('Chemistry', 1),
@@ -433,5 +692,5 @@ INSERT INTO public.tags (name, level) VALUES
   ('Art & Design', 1)
 ON CONFLICT (name, level) DO NOTHING;
 
--- 6. Force PostgREST Cache Reload
+-- 7. Force PostgREST Cache Reload
 NOTIFY pgrst, 'reload schema';

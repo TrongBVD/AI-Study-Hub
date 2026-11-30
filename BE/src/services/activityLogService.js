@@ -8,7 +8,7 @@ async function createActivityLog({
     entityId,
     oldData = null,
     newData = null,
-    request = null,
+    request: _request = null,
     riskLevel = "INFO",
     details = null,
 }) {

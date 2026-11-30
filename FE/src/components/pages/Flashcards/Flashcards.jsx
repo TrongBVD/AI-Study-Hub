@@ -12,6 +12,7 @@ import {
   FaTrash,
 } from "react-icons/fa";
 import api from "../../../utils/api.js";
+import { getStoredUser } from "../../../utils/authToken.js";
 import "./Flashcards.css";
 
 const MAX_FLASHCARD_HISTORY_SETS = 30;
@@ -32,9 +33,15 @@ function getFlashcardSetId(documentId, cards) {
 
 function Flashcards() {
   const [searchParams, setSearchParams] = useSearchParams();
+  const storedUser = getStoredUser();
+  const isUnlimitedAiUser =
+    String(storedUser?.username || "").trim().toLowerCase() === "trongdev";
   const requestedDocumentIds = useMemo(
-    () => searchParams.getAll("documentId").slice(0, MAX_FLASHCARD_DOCUMENTS),
-    [searchParams],
+    () => {
+      const ids = searchParams.getAll("documentId");
+      return isUnlimitedAiUser ? ids : ids.slice(0, MAX_FLASHCARD_DOCUMENTS);
+    },
+    [searchParams, isUnlimitedAiUser],
   );
   const shouldAutoGenerate = searchParams.get("generate") === "1";
   const autoGenerateHandledRef = useRef(false);
@@ -273,7 +280,7 @@ function Flashcards() {
       if (exists) {
         return current.filter((id) => String(id) !== String(documentId));
       }
-      if (current.length >= MAX_FLASHCARD_DOCUMENTS) {
+      if (!isUnlimitedAiUser && current.length >= MAX_FLASHCARD_DOCUMENTS) {
         setMessage(`Select up to ${MAX_FLASHCARD_DOCUMENTS} documents per flashcard set.`);
         return current;
       }
@@ -475,7 +482,11 @@ function Flashcards() {
           <div className="flashcards-field">
             <label>
               Approved documents
-              <span>{selectedDocumentIds.length}/{MAX_FLASHCARD_DOCUMENTS} selected</span>
+              <span>
+                {isUnlimitedAiUser
+                  ? `${selectedDocumentIds.length} selected (Unlimited)`
+                  : `${selectedDocumentIds.length}/${MAX_FLASHCARD_DOCUMENTS} selected`}
+              </span>
             </label>
             <div className="flashcards-document-picker">
               {documents.length === 0 ? (

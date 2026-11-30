@@ -5,6 +5,21 @@ const {
   getWorkspaceRoleLabel,
 } = require("./workspaceHelpers");
 
+const NOTIFICATION_ACTION_TYPES = [
+  "WORKSPACE_ROLE_CHANGED",
+  "WORKSPACE_RENAMED",
+  "WORKSPACE_DELETED",
+  "WORKSPACE_RESTORED",
+  "DOCUMENT_APPROVED",
+  "DOCUMENT_REJECTED",
+  "DOCUMENT_UPLOADED",
+  "DOCUMENT_TAGGING_FAILED",
+  "DOCUMENT_DELETED",
+  "WORKSPACE_INVITATION_PENDING",
+  "WORKSPACE_MEMBER_JOINED",
+  "WORKSPACE_MEMBER_LEFT",
+];
+
 exports.notifyWorkspaceMembers = notifyWorkspaceMembers;
 
 exports.markAllNotificationsAsRead = async (req, res) => {
@@ -24,12 +39,16 @@ exports.markAllNotificationsAsRead = async (req, res) => {
     const { data: logs } = await supabase
       .from("activity_logs")
       .select("id, new_data")
-      .eq("user_id", userId);
+      .eq("user_id", userId)
+      .in("action_type", NOTIFICATION_ACTION_TYPES)
+      .order("created_at", { ascending: false })
+      .limit(30);
 
     if (logs && logs.length > 0) {
-      for (const logItem of logs) {
-        if (!logItem.new_data?.is_read) {
-          await supabase
+      const unreadLogs = logs.filter((logItem) => !logItem.new_data?.is_read);
+      await Promise.allSettled(
+        unreadLogs.map((logItem) =>
+          supabase
             .from("activity_logs")
             .update({
               new_data: {
@@ -37,9 +56,9 @@ exports.markAllNotificationsAsRead = async (req, res) => {
                 is_read: true,
               },
             })
-            .eq("id", logItem.id);
-        }
-      }
+            .eq("id", logItem.id),
+        ),
+      );
     }
 
     return res.status(200).json({
@@ -72,20 +91,7 @@ exports.listMyWorkspaceNotifications = async (req, res) => {
       .from("activity_logs")
       .select("id, entity_id, action_type, old_data, new_data, details, created_at")
       .eq("user_id", req.user.id)
-      .in("action_type", [
-        "WORKSPACE_ROLE_CHANGED",
-        "WORKSPACE_RENAMED",
-        "WORKSPACE_DELETED",
-        "WORKSPACE_RESTORED",
-        "DOCUMENT_APPROVED",
-        "DOCUMENT_REJECTED",
-        "DOCUMENT_UPLOADED",
-        "DOCUMENT_TAGGING_FAILED",
-        "DOCUMENT_DELETED",
-        "WORKSPACE_INVITATION_PENDING",
-        "WORKSPACE_MEMBER_JOINED",
-        "WORKSPACE_MEMBER_LEFT",
-      ])
+      .in("action_type", NOTIFICATION_ACTION_TYPES)
       .order("created_at", { ascending: false })
       .limit(30);
 

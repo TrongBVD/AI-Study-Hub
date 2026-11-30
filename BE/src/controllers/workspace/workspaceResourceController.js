@@ -160,7 +160,9 @@ exports.reviewDocument = async (req, res) => {
 
     const { data: document, error: documentError } = await supabase
       .from("documents")
-      .select("*")
+      .select(
+        "id, uploader_id, workspace_id, library_id, title, file_url, file_size_bytes, is_public, status, ai_reject_reason, reviewed_by_admin_id, reviewed_at, admin_review_reason, replacement_document_ids, deleted_at, created_at",
+      )
       .eq("id", documentId)
       .eq("workspace_id", workspaceId)
       .is("deleted_at", null)
@@ -269,6 +271,28 @@ exports.reviewDocument = async (req, res) => {
 
         throw replacementDeleteError;
       }
+
+      await Promise.allSettled([
+        supabase
+          .from("document_chunks")
+          .delete()
+          .in("document_id", replacementDocumentIds),
+        supabase
+          .from("document_tags")
+          .delete()
+          .in("document_id", replacementDocumentIds),
+      ]);
+    } else if (decision === "REJECT") {
+      await Promise.allSettled([
+        supabase
+          .from("document_chunks")
+          .delete()
+          .eq("document_id", documentId),
+        supabase
+          .from("document_tags")
+          .delete()
+          .eq("document_id", documentId),
+      ]);
     }
 
     return res.status(200).json({

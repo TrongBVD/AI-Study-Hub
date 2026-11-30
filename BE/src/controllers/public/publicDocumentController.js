@@ -1,4 +1,5 @@
 const supabase = require("../../config/supabase");
+const { recordDailyQuotaDownload } = require("../../services/quotaService");
 const BUCKET = process.env.SUPABASE_DOCUMENT_BUCKET || "documents";
 
 exports.viewPublicDocument = async (req, res) => {

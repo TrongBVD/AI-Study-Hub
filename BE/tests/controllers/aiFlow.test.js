@@ -345,8 +345,94 @@ describe("AI Pipeline Main Flow Tests", () => {
             chatLimit: 30,
             chatsUsed: 5,
             chatsRemaining: 25,
+            isUnlimited: false,
           }),
         })
+      );
+    });
+
+    test("grants unlimited daily and per-turn chatbot quota to user trongdev", async () => {
+      req.user = {
+        id: "130b425a-4303-4c85-931c-5bb69fc7c8b8",
+        username: "trongdev",
+        role: "USER",
+      };
+      const mockChain = supabase.from();
+      mockChain.maybeSingle.mockResolvedValueOnce({
+        data: { chat_count: 250, tokens_consumed: 312500 },
+        error: null,
+      });
+
+      await aiController.getAiSummary(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: "success",
+          data: expect.objectContaining({
+            chatLimit: null,
+            chatsUsed: 250,
+            chatsRemaining: null,
+            isUnlimited: true,
+          }),
+        }),
+      );
+    });
+
+    test("allows trongdev to exceed daily limit, question length, and 10-file per-turn selection cap", async () => {
+      req.user = {
+        id: "130b425a-4303-4c85-931c-5bb69fc7c8b8",
+        username: "trongdev",
+        role: "USER",
+      };
+      const twelveIds = Array.from({ length: 12 }, (_, idx) => `doc-${idx + 1}`);
+      req.body = {
+        scope: "SELECTED",
+        selectedDocIds: twelveIds,
+        question: "Q".repeat(2500),
+      };
+
+      const mockChain = supabase.from();
+      twelveIds.forEach((docId) => {
+        mockChain.maybeSingle.mockResolvedValueOnce({
+          data: {
+            id: docId,
+            status: "APPROVED",
+            title: `${docId}.pdf`,
+            file_url: `user/${docId}.pdf`,
+          },
+          error: null,
+        });
+        canAccessDocument.mockResolvedValueOnce(true);
+      });
+      // Usage log already at 99 chats today (far above 30) — should still NOT throw 429
+      mockChain.maybeSingle.mockResolvedValueOnce({
+        data: { id: "log-trongdev", chat_count: 99, tokens_consumed: 50000 },
+        error: null,
+      });
+
+      supabase.rpc.mockResolvedValueOnce({
+        data: [
+          {
+            document_id: "doc-1",
+            chunk_index: 0,
+            content: "Momentum answer chunk.",
+            similarity: 0.94,
+          },
+        ],
+        error: null,
+      });
+
+      await aiController.chatWithDocument(req, res);
+
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: "success",
+          data: expect.objectContaining({
+            documentIds: twelveIds,
+          }),
+        }),
       );
     });
   });

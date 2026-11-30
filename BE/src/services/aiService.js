@@ -1,18 +1,25 @@
+const crypto = require("crypto");
+const axios = require("axios");
+
 let aiClient = null;
-const DEFAULT_OPENAI_CHAT_COMPLETIONS_URL =
-  "https://api.openai.com/v1/chat/completions";
-const DEFAULT_OPENAI_TEXT_MODEL = "gpt-4.1-mini";
-const DEFAULT_GEMINI_TEXT_MODEL = "gemini-2.5-flash";
+const DEFAULT_FREEMODEL_BASE_URL = "https://freemodel.in/v1";
+const DEFAULT_FREEMODEL_TEXT_MODEL = "gpt-6-luna";
+const DEFAULT_FREEMODEL_TIMEOUT_MS = 60000;
+const FREEMODEL_FALLBACK_DELAY_MS = 1000;
+const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+const DEFAULT_OPENROUTER_EMBEDDING_MODEL = "google/gemini-embedding-2";
+const DEFAULT_OPENROUTER_TIMEOUT_MS = 45000;
+const DEFAULT_GEMINI_TEXT_MODEL = "gemini-3.5-flash-lite";
 const DEFAULT_GEMINI_TEXT_FALLBACK_MODELS = [
-  "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
   "gemini-2.5-flash-lite",
+  "gemini-2.5-flash",
 ];
 const DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-2";
+const DEFAULT_GEMINI_EMBEDDING_FALLBACK_MODELS = ["gemini-embedding-001"];
 const TEXT_GENERATION_TEMPERATURE = 0.2;
 const GEMINI_FALLBACK_DELAY_MS = 1000;
-const MODERATION_INPUT_MAX_CHARS = 12000;
-const DOCUMENT_EMBEDDING_MAX_ATTEMPTS = 5;
+const DOCUMENT_EMBEDDING_MAX_ATTEMPTS = 2;
 const QUERY_EMBEDDING_MAX_ATTEMPTS = 2;
 const EMBEDDING_INPUT_MAX_CHARS = 7000;
 const EMBEDDING_OUTPUT_DIMENSIONS = 768;
@@ -24,9 +31,47 @@ const CHAT_CLASSIFICATION_MAX_CHARS = 2000;
 const FLASHCARD_CONTEXT_MAX_CHARS = 150000;
 const DOCUMENT_ANALYSIS_MAX_CHARS = 8000;
 const MAX_GENERATED_FLASHCARDS = 20;
-const EMBEDDING_BATCH_SIZE = 4;
-const EMBEDDING_BATCH_DELAY_MS = 1250;
-const EMBEDDING_REQUEST_DELAY_MS = 400;
+
+// Native batching: Gemini embedContent accepts an array of contents in a single HTTP request (up to 100 items)
+const EMBEDDING_BATCH_SIZE = Math.min(
+  100,
+  Math.max(1, Number(process.env.EMBEDDING_BATCH_SIZE) || 50),
+);
+const EMBEDDING_BATCH_DELAY_MS = 300;
+const EMBEDDING_REQUEST_DELAY_MS = 250;
+
+// In-memory TTL caches to prevent redundant Gemini API calls across consecutive workflow steps
+const ANALYSIS_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const CHAT_CLASSIFICATION_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const QUERY_EMBEDDING_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const MAX_CACHE_ENTRIES = 200;
+
+const documentAnalysisCache = new Map();
+const chatClassificationCache = new Map();
+const queryEmbeddingCache = new Map();
+
+function getCachedEntry(cacheMap, key) {
+  const entry = cacheMap.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    cacheMap.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCachedEntry(cacheMap, key, value, ttlMs) {
+  if (cacheMap.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = cacheMap.keys().next().value;
+    if (oldestKey !== undefined) {
+      cacheMap.delete(oldestKey);
+    }
+  }
+  cacheMap.set(key, {
+    value,
+    expiresAt: Date.now() + ttlMs,
+  });
+}
 
 /**
  * Create and reuse Gemini client.
@@ -52,59 +97,93 @@ async function getAiClient() {
   return aiClient;
 }
 
-function getOpenAiConfig() {
-  return {
-    apiKey: process.env.OPENAI_API_KEY,
-    model: process.env.OPENAI_TEXT_MODEL || DEFAULT_OPENAI_TEXT_MODEL,
-    baseUrl:
-      process.env.OPENAI_BASE_URL || DEFAULT_OPENAI_CHAT_COMPLETIONS_URL,
-  };
-}
-
 function isRetryableAiError(error) {
   const statusCode = Number(error?.status);
   return [404, 429, 503].includes(statusCode);
 }
 
-async function generateTextWithOpenAi(prompt) {
-  const { apiKey, model, baseUrl } = getOpenAiConfig();
-
-  if (!apiKey) {
-    throw new Error("Missing OPENAI_API_KEY in .env file.");
+function getFreeModelApiKey() {
+  const raw = String(process.env.FREEMODEL_API_KEY || "").trim();
+  if (!raw || raw === "your_freemodel_api_key_here") {
+    return "";
   }
+  return raw;
+}
 
-  const response = await fetch(baseUrl, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        {
-          role: "user",
-          content: prompt,
-        },
-      ],
-      temperature: TEXT_GENERATION_TEMPERATURE,
-    }),
-  });
+function getFreeModelBaseUrl() {
+  return String(process.env.FREEMODEL_BASE_URL || DEFAULT_FREEMODEL_BASE_URL)
+    .trim()
+    .replace(/\/+$/, "");
+}
 
-  const data = await response.json().catch(() => ({}));
+function getFreeModelCandidates(options = {}) {
+  const primaryModel =
+    options.model ||
+    (options.task === "analysis" && process.env.FREEMODEL_ANALYSIS_MODEL) ||
+    process.env.FREEMODEL_TEXT_MODEL ||
+    DEFAULT_FREEMODEL_TEXT_MODEL;
 
-  if (!response.ok) {
-    const message = data?.error?.message || "OpenAI text generation failed.";
-    const error = new Error(message);
-    error.status = response.status;
-    throw error;
+  const fallbackModels = String(process.env.FREEMODEL_TEXT_FALLBACK_MODELS || "")
+    .split(",")
+    .map((model) => model.trim())
+    .filter(Boolean);
+
+  return [String(primaryModel).trim(), ...fallbackModels].filter(
+    (model, index, models) => model && models.indexOf(model) === index,
+  );
+}
+
+function extractOpenAiMessageText(content) {
+  if (typeof content === "string") {
+    return content;
   }
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part.text === "string") return part.text;
+        return "";
+      })
+      .join("");
+  }
+  return "";
+}
 
-  return data?.choices?.[0]?.message?.content || "";
+function normalizeFreeModelError(error, model) {
+  const statusCode =
+    Number(error?.response?.status || error?.status || error?.statusCode) || 0;
+  const apiMessage =
+    error?.response?.data?.error?.message ||
+    error?.response?.data?.message ||
+    error?.message ||
+    `FreeModel request failed for model ${model}.`;
+
+  const normalized = new Error(apiMessage);
+  if (statusCode > 0) {
+    normalized.status = statusCode;
+    normalized.statusCode = statusCode;
+  }
+  normalized.provider = "freemodel";
+  normalized.model = model;
+  if (error?.code) {
+    normalized.code = error.code;
+  }
+  return normalized;
+}
+
+function isRetryableFreeModelError(error) {
+  const statusCode = Number(error?.status || error?.statusCode) || 0;
+  if (statusCode === 401 || statusCode === 402) {
+    return false;
+  }
+  if ([404, 408, 429, 500, 502, 503, 504].includes(statusCode)) {
+    return true;
+  }
+  return statusCode === 0;
 }
 
 /**
- * Extract JSON from Gemini output.
+ * Extract JSON from AI output.
  * Sometimes AI wraps JSON in ```json ... ```, so this function cleans it.
  */
 function extractJson(text) {
@@ -134,10 +213,87 @@ function extractJson(text) {
   return JSON.parse(cleaned.slice(start, end + 1));
 }
 
-/**
- * General text generation using Gemini first, then OpenAI if Gemini is rate-limited.
- */
-async function generateText(prompt) {
+async function generateTextWithFreeModel(prompt, options = {}) {
+  const apiKey = getFreeModelApiKey();
+  if (!apiKey) {
+    throw new Error("Missing FREEMODEL_API_KEY in .env file.");
+  }
+
+  const baseUrl = getFreeModelBaseUrl();
+  const timeoutMs = Math.max(
+    5000,
+    Number(process.env.FREEMODEL_TIMEOUT_MS) || DEFAULT_FREEMODEL_TIMEOUT_MS,
+  );
+  const modelCandidates = getFreeModelCandidates(options);
+  const modelErrors = [];
+
+  for (const model of modelCandidates) {
+    const payload = {
+      model,
+      temperature: TEXT_GENERATION_TEMPERATURE,
+      messages: [{ role: "user", content: prompt }],
+    };
+
+    // OpenAI-compatible json_object mode only supports top-level JSON objects, not JSON arrays.
+    if (options.json && options.jsonType !== "array") {
+      payload.response_format = { type: "json_object" };
+    }
+
+    try {
+      const response = await axios.post(
+        `${baseUrl}/chat/completions`,
+        payload,
+        {
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+          },
+          timeout: timeoutMs,
+        },
+      );
+
+      const text = extractOpenAiMessageText(
+        response.data?.choices?.[0]?.message?.content,
+      );
+      if (!text.trim()) {
+        throw new Error(`FreeModel model ${model} returned an empty response.`);
+      }
+
+      return text;
+    } catch (rawError) {
+      const error = normalizeFreeModelError(rawError, model);
+      modelErrors.push(error);
+
+      const statusCode = Number(error?.status) || 0;
+      const canTryFallback = isRetryableFreeModelError(error);
+      const hasAnotherModel = model !== modelCandidates.at(-1);
+
+      if (!canTryFallback || !hasAnotherModel) {
+        break;
+      }
+
+      console.warn(
+        `[FreeModel] Model ${model} is unavailable (${statusCode || error.code || "error"}); trying a fallback model.`,
+      );
+
+      if (statusCode === 429) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, FREEMODEL_FALLBACK_DELAY_MS),
+        );
+      }
+    }
+  }
+
+  const actionableError =
+    modelErrors.find((error) => Number(error?.status) === 402) ||
+    modelErrors.find((error) => Number(error?.status) === 429) ||
+    modelErrors.find((error) => Number(error?.status) === 503) ||
+    modelErrors.at(-1);
+
+  throw actionableError || new Error("No FreeModel text model is available.");
+}
+
+async function generateTextWithGemini(prompt, options = {}) {
   const ai = await getAiClient();
   const configuredFallbackModels = String(
     process.env.GEMINI_TEXT_FALLBACK_MODELS ||
@@ -152,11 +308,17 @@ async function generateText(prompt) {
   ].filter((model, index, models) => models.indexOf(model) === index);
   const modelErrors = [];
 
+  const generationConfig = {
+    temperature: TEXT_GENERATION_TEMPERATURE,
+    ...(options.json ? { responseMimeType: "application/json" } : {}),
+  };
+
   for (const model of modelCandidates) {
     try {
       const response = await ai.models.generateContent({
         model,
         contents: prompt,
+        config: generationConfig,
       });
 
       return response.text || "";
@@ -191,39 +353,195 @@ async function generateText(prompt) {
     modelErrors.find((error) => Number(error?.status) === 503) ||
     modelErrors.at(-1);
 
-  if (process.env.OPENAI_API_KEY && isRetryableAiError(actionableError)) {
-    console.warn("[AI] Gemini text models unavailable; trying OpenAI fallback.");
-    return generateTextWithOpenAi(prompt);
-  }
-
   throw actionableError || new Error("No AI text model is available.");
 }
 
 /**
- * Create vector embedding for document chunks or user questions.
- *
- * Supabase pgvector column is VECTOR(768), so outputDimensionality = 768.
+ * General text generation using FreeModel (OpenAI-compatible, e.g. gpt-6-luna)
+ * when configured, with automatic fallback to Gemini if available.
  */
-async function createEmbedding(
-  text,
-  mode = "document",
-  maxAttempts = null,
-) {
-  const ai = await getAiClient();
-  const configuredMaxAttempts = Number(maxAttempts);
-  const effectiveMaxAttempts = Number.isInteger(configuredMaxAttempts)
-    ? Math.max(1, configuredMaxAttempts)
-    : mode === "query"
-      ? QUERY_EMBEDDING_MAX_ATTEMPTS
-      : DOCUMENT_EMBEDDING_MAX_ATTEMPTS;
+async function generateText(prompt, options = {}) {
+  const providerMode = String(process.env.AI_TEXT_PROVIDER || "auto")
+    .trim()
+    .toLowerCase();
+  const hasFreeModel = Boolean(getFreeModelApiKey());
+  const hasGemini = Boolean(String(process.env.GEMINI_API_KEY || "").trim());
 
+  if (providerMode === "gemini") {
+    return generateTextWithGemini(prompt, options);
+  }
+
+  if (providerMode === "freemodel") {
+    return generateTextWithFreeModel(prompt, options);
+  }
+
+  if (hasFreeModel) {
+    try {
+      return await generateTextWithFreeModel(prompt, options);
+    } catch (freeModelError) {
+      if (!hasGemini) {
+        throw freeModelError;
+      }
+      console.warn(
+        `[AI] FreeModel failed (${freeModelError.status || freeModelError.message}); falling back to Gemini.`,
+      );
+      return generateTextWithGemini(prompt, options);
+    }
+  }
+
+  return generateTextWithGemini(prompt, options);
+}
+
+function formatEmbeddingPrompt(text, mode = "document") {
   const prefix =
     mode === "query"
       ? "Represent this question for retrieving relevant study document chunks: "
       : "Represent this study document chunk for retrieval: ";
 
-  const promptText =
-    prefix + String(text || "").slice(0, EMBEDDING_INPUT_MAX_CHARS);
+  return prefix + String(text || "").slice(0, EMBEDDING_INPUT_MAX_CHARS);
+}
+
+function getOpenRouterApiKey() {
+  const raw = String(process.env.OPENROUTER_API_KEY || "").trim();
+  if (!raw || raw === "your_openrouter_api_key_here") {
+    return "";
+  }
+  return raw;
+}
+
+function getOpenRouterBaseUrl() {
+  return String(process.env.OPENROUTER_BASE_URL || DEFAULT_OPENROUTER_BASE_URL)
+    .trim()
+    .replace(/\/+$/, "");
+}
+
+function getOpenRouterEmbeddingModel() {
+  return String(
+    process.env.OPENROUTER_EMBEDDING_MODEL || DEFAULT_OPENROUTER_EMBEDDING_MODEL,
+  ).trim();
+}
+
+function normalizeOpenRouterError(error, model) {
+  const statusCode =
+    Number(error?.response?.status || error?.status || error?.statusCode) || 0;
+  const apiMessage =
+    error?.response?.data?.error?.message ||
+    error?.response?.data?.message ||
+    error?.message ||
+    `OpenRouter embedding request failed for model ${model}.`;
+
+  const normalized = new Error(apiMessage);
+  if (statusCode > 0) {
+    normalized.status = statusCode;
+    normalized.statusCode = statusCode;
+  }
+  normalized.provider = "openrouter";
+  normalized.model = model;
+  if (error?.code) {
+    normalized.code = error.code;
+  }
+  return normalized;
+}
+
+/**
+ * Create one or more 768-dim embeddings via OpenRouter (/api/v1/embeddings).
+ * Default model: google/gemini-embedding-2 (exact 1.000000 cosine parity with Google AI Studio).
+ */
+async function createEmbeddingsWithOpenRouter(
+  texts,
+  mode = "document",
+  maxAttempts = DOCUMENT_EMBEDDING_MAX_ATTEMPTS,
+) {
+  const apiKey = getOpenRouterApiKey();
+  if (!apiKey) {
+    throw new Error("Missing OPENROUTER_API_KEY in .env file.");
+  }
+
+  const baseUrl = getOpenRouterBaseUrl();
+  const model = getOpenRouterEmbeddingModel();
+  const timeoutMs = Math.max(
+    5000,
+    Number(process.env.OPENROUTER_TIMEOUT_MS) || DEFAULT_OPENROUTER_TIMEOUT_MS,
+  );
+  const formattedInputs = texts.map((text) => formatEmbeddingPrompt(text, mode));
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const response = await axios.post(
+        `${baseUrl}/embeddings`,
+        {
+          model,
+          input: formattedInputs,
+          dimensions: EMBEDDING_OUTPUT_DIMENSIONS,
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+            "HTTP-Referer":
+              process.env.FRONTEND_URL || "https://ai-study-hub-eight.vercel.app",
+            "X-Title": "AI StudyHub",
+          },
+          timeout: timeoutMs,
+        },
+      );
+
+      const items = response.data?.data;
+      if (!Array.isArray(items) || items.length !== texts.length) {
+        throw new Error(
+          `Batch embedding response count mismatch from OpenRouter (${items?.length || 0}/${texts.length}).`,
+        );
+      }
+
+      const ordered = [...items].sort(
+        (a, b) => Number(a?.index ?? 0) - Number(b?.index ?? 0),
+      );
+      const vectors = ordered.map((item) =>
+        Array.isArray(item?.embedding) ? item.embedding : null,
+      );
+
+      if (vectors.some((v) => !Array.isArray(v) || v.length !== EMBEDDING_OUTPUT_DIMENSIONS)) {
+        throw new Error(
+          `OpenRouter returned invalid embedding dimensions (expected ${EMBEDDING_OUTPUT_DIMENSIONS}).`,
+        );
+      }
+
+      return vectors;
+    } catch (rawError) {
+      const error = normalizeOpenRouterError(rawError, model);
+      const statusCode = Number(error?.status || error?.statusCode) || 0;
+      const errorMessage = String(error?.message || "").toLowerCase();
+      const isRetryableError =
+        [408, 429, 500, 502, 503, 504].includes(statusCode) ||
+        errorMessage.includes("timeout") ||
+        errorMessage.includes("network") ||
+        errorMessage.includes("temporarily unavailable");
+
+      if (isRetryableError && attempt < maxAttempts) {
+        const delayMs = Math.min(
+          EMBEDDING_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1),
+          EMBEDDING_RETRY_MAX_DELAY_MS,
+        );
+        console.warn(
+          `[OpenRouter Embedding] Temporary failure (${statusCode || "network"}). Retrying in ${delayMs}ms (attempt ${attempt + 1}/${maxAttempts})...`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+
+      throw error;
+    }
+  }
+}
+
+async function createEmbeddingWithGemini(
+  text,
+  mode = "document",
+  effectiveMaxAttempts = DOCUMENT_EMBEDDING_MAX_ATTEMPTS,
+) {
+  const ai = await getAiClient();
+  const promptText = formatEmbeddingPrompt(text, mode);
+  const taskType = mode === "query" ? "RETRIEVAL_QUERY" : "RETRIEVAL_DOCUMENT";
 
   for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt += 1) {
     try {
@@ -234,6 +552,7 @@ async function createEmbedding(
         contents: promptText,
         config: {
           outputDimensionality: EMBEDDING_OUTPUT_DIMENSIONS,
+          taskType,
         },
       });
 
@@ -271,6 +590,164 @@ async function createEmbedding(
 }
 
 /**
+ * Create vector embedding for a single document chunk or user question.
+ * Uses OpenRouter (google/gemini-embedding-2, 768 dims) when configured,
+ * with automatic fallback to direct Google Gemini if available.
+ *
+ * Supabase pgvector column is VECTOR(768), so dimensions = 768.
+ */
+async function createEmbedding(
+  text,
+  mode = "document",
+  maxAttempts = null,
+) {
+  const normalizedText = String(text || "").trim();
+  const cacheKey = mode === "query" ? `q:${normalizedText}` : null;
+  if (cacheKey) {
+    const cachedEmbedding = getCachedEntry(queryEmbeddingCache, cacheKey);
+    if (cachedEmbedding) {
+      return cachedEmbedding;
+    }
+  }
+
+  const configuredMaxAttempts = Number(maxAttempts);
+  const effectiveMaxAttempts = Number.isInteger(configuredMaxAttempts)
+    ? Math.max(1, configuredMaxAttempts)
+    : mode === "query"
+      ? QUERY_EMBEDDING_MAX_ATTEMPTS
+      : DOCUMENT_EMBEDDING_MAX_ATTEMPTS;
+
+  const providerMode = String(process.env.AI_EMBEDDING_PROVIDER || "auto")
+    .trim()
+    .toLowerCase();
+  const hasOpenRouter = Boolean(getOpenRouterApiKey());
+  const hasGemini = Boolean(String(process.env.GEMINI_API_KEY || "").trim());
+
+  let values;
+  if (providerMode === "gemini") {
+    values = await createEmbeddingWithGemini(text, mode, effectiveMaxAttempts);
+  } else if (providerMode === "openrouter") {
+    const [vec] = await createEmbeddingsWithOpenRouter([text], mode, effectiveMaxAttempts);
+    values = vec;
+  } else if (hasOpenRouter) {
+    try {
+      const [vec] = await createEmbeddingsWithOpenRouter([text], mode, effectiveMaxAttempts);
+      values = vec;
+    } catch (orError) {
+      if (!hasGemini) throw orError;
+      console.warn(
+        `[AI Embedding] OpenRouter failed (${orError.status || orError.message}); falling back to Gemini.`,
+      );
+      values = await createEmbeddingWithGemini(text, mode, effectiveMaxAttempts);
+    }
+  } else {
+    values = await createEmbeddingWithGemini(text, mode, effectiveMaxAttempts);
+  }
+
+  if (cacheKey && Array.isArray(values)) {
+    setCachedEntry(queryEmbeddingCache, cacheKey, values, QUERY_EMBEDDING_CACHE_TTL_MS);
+  }
+
+  return values;
+}
+
+async function createNativeEmbeddingBatchWithGemini(
+  texts,
+  mode = "document",
+  maxAttempts = DOCUMENT_EMBEDDING_MAX_ATTEMPTS,
+) {
+  const ai = await getAiClient();
+  const contentItems = texts.map((text) => ({
+    parts: [{ text: formatEmbeddingPrompt(text, mode) }],
+  }));
+  const taskType = mode === "query" ? "RETRIEVAL_QUERY" : "RETRIEVAL_DOCUMENT";
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const response = await ai.models.embedContent({
+        model:
+          process.env.GEMINI_EMBEDDING_MODEL ||
+          DEFAULT_GEMINI_EMBEDDING_MODEL,
+        contents: contentItems,
+        config: {
+          outputDimensionality: EMBEDDING_OUTPUT_DIMENSIONS,
+          taskType,
+        },
+      });
+
+      const embeddingsList = response.embeddings;
+      if (!Array.isArray(embeddingsList) || embeddingsList.length !== texts.length) {
+        throw new Error("Batch embedding response count mismatch from Gemini.");
+      }
+
+      return embeddingsList.map((item) =>
+        Array.isArray(item?.values) ? item.values : null,
+      );
+    } catch (error) {
+      const statusCode = Number(error?.status || error?.statusCode);
+      const errorMessage = String(error?.message || "").toLowerCase();
+      const isRetryableError =
+        [408, 429, 500, 502, 503, 504].includes(statusCode) ||
+        errorMessage.includes("timeout") ||
+        errorMessage.includes("network") ||
+        errorMessage.includes("temporarily unavailable");
+
+      if (isRetryableError && attempt < maxAttempts) {
+        const delayMs = Math.min(
+          EMBEDDING_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1),
+          EMBEDDING_RETRY_MAX_DELAY_MS,
+        );
+        console.warn(
+          `[Gemini Batch Embedding] Temporary failure (${statusCode || "network"}). Retrying batch in ${delayMs}ms (attempt ${attempt + 1}/${maxAttempts})...`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+
+      throw error;
+    }
+  }
+}
+
+/**
+ * Send a native batch of texts in a single embedding request via OpenRouter
+ * (primary when OPENROUTER_API_KEY is configured) or direct Google Gemini.
+ */
+async function createNativeEmbeddingBatch(
+  texts,
+  mode = "document",
+  maxAttempts = DOCUMENT_EMBEDDING_MAX_ATTEMPTS,
+) {
+  const providerMode = String(process.env.AI_EMBEDDING_PROVIDER || "auto")
+    .trim()
+    .toLowerCase();
+  const hasOpenRouter = Boolean(getOpenRouterApiKey());
+  const hasGemini = Boolean(String(process.env.GEMINI_API_KEY || "").trim());
+
+  if (providerMode === "gemini") {
+    return createNativeEmbeddingBatchWithGemini(texts, mode, maxAttempts);
+  }
+
+  if (providerMode === "openrouter") {
+    return createEmbeddingsWithOpenRouter(texts, mode, maxAttempts);
+  }
+
+  if (hasOpenRouter) {
+    try {
+      return await createEmbeddingsWithOpenRouter(texts, mode, maxAttempts);
+    } catch (orError) {
+      if (!hasGemini) throw orError;
+      console.warn(
+        `[AI Batch Embedding] OpenRouter failed (${orError.status || orError.message}); falling back to Gemini.`,
+      );
+      return createNativeEmbeddingBatchWithGemini(texts, mode, maxAttempts);
+    }
+  }
+
+  return createNativeEmbeddingBatchWithGemini(texts, mode, maxAttempts);
+}
+
+/**
  * Convert embedding array to pgvector string format.
  *
  * Example:
@@ -286,11 +763,502 @@ function toVectorLiteral(values) {
   return `[${values.join(",")}]`;
 }
 
+const SUPERSCRIPT_CHAR_MAP = {
+  0: "⁰",
+  1: "¹",
+  2: "²",
+  3: "³",
+  4: "⁴",
+  5: "⁵",
+  6: "⁶",
+  7: "⁷",
+  8: "⁸",
+  9: "⁹",
+  "+": "⁺",
+  "-": "⁻",
+  "=": "⁼",
+  "(": "⁽",
+  ")": "⁾",
+  n: "ⁿ",
+  i: "ⁱ",
+};
+
+const SUBSCRIPT_DIGIT_MAP = {
+  0: "₀",
+  1: "₁",
+  2: "₂",
+  3: "₃",
+  4: "₄",
+  5: "₅",
+  6: "₆",
+  7: "₇",
+  8: "₈",
+  9: "₉",
+  "+": "₊",
+  "-": "₋",
+  "=": "₌",
+  "(": "₍",
+  ")": "₎",
+};
+
+const LATEX_SYMBOL_REPLACEMENTS = [
+  [/\\varepsilon(?![A-Za-z])/g, "ε"],
+  [/\\varphi(?![A-Za-z])/g, "φ"],
+  [/\\vartheta(?![A-Za-z])/g, "θ"],
+  [/\\alpha(?![A-Za-z])/g, "α"],
+  [/\\beta(?![A-Za-z])/g, "β"],
+  [/\\gamma(?![A-Za-z])/g, "γ"],
+  [/\\Gamma(?![A-Za-z])/g, "Γ"],
+  [/\\delta(?![A-Za-z])/g, "δ"],
+  [/\\Delta(?![A-Za-z])/g, "Δ"],
+  [/\\epsilon(?![A-Za-z])/g, "ε"],
+  [/\\zeta(?![A-Za-z])/g, "ζ"],
+  [/\\eta(?![A-Za-z])/g, "η"],
+  [/\\theta(?![A-Za-z])/g, "θ"],
+  [/\\Theta(?![A-Za-z])/g, "Θ"],
+  [/\\iota(?![A-Za-z])/g, "ι"],
+  [/\\kappa(?![A-Za-z])/g, "κ"],
+  [/\\lambda(?![A-Za-z])/g, "λ"],
+  [/\\Lambda(?![A-Za-z])/g, "Λ"],
+  [/\\mu(?![A-Za-z])/g, "μ"],
+  [/\\nu(?![A-Za-z])/g, "ν"],
+  [/\\xi(?![A-Za-z])/g, "ξ"],
+  [/\\Xi(?![A-Za-z])/g, "Ξ"],
+  [/\\pi(?![A-Za-z])/g, "π"],
+  [/\\Pi(?![A-Za-z])/g, "Π"],
+  [/\\rho(?![A-Za-z])/g, "ρ"],
+  [/\\sigma(?![A-Za-z])/g, "σ"],
+  [/\\Sigma(?![A-Za-z])/g, "Σ"],
+  [/\\tau(?![A-Za-z])/g, "τ"],
+  [/\\upsilon(?![A-Za-z])/g, "υ"],
+  [/\\phi(?![A-Za-z])/g, "φ"],
+  [/\\Phi(?![A-Za-z])/g, "Φ"],
+  [/\\chi(?![A-Za-z])/g, "χ"],
+  [/\\psi(?![A-Za-z])/g, "ψ"],
+  [/\\Psi(?![A-Za-z])/g, "Ψ"],
+  [/\\omega(?![A-Za-z])/g, "ω"],
+  [/\\Omega(?![A-Za-z])/g, "Ω"],
+  [/\\(?:ge|geq)(?![A-Za-z])/g, "≥"],
+  [/\\(?:le|leq)(?![A-Za-z])/g, "≤"],
+  [/\\(?:ne|neq)(?![A-Za-z])/g, "≠"],
+  [/\\approx(?![A-Za-z])/g, "≈"],
+  [/\\equiv(?![A-Za-z])/g, "≡"],
+  [/\\sim(?![A-Za-z])/g, "∼"],
+  [/\\pm(?![A-Za-z])/g, "±"],
+  [/\\mp(?![A-Za-z])/g, "∓"],
+  [/\\times(?![A-Za-z])/g, "×"],
+  [/\\cdot(?![A-Za-z])/g, "·"],
+  [/\\div(?![A-Za-z])/g, "÷"],
+  [/\\infty(?![A-Za-z])/g, "∞"],
+  [/\\sum(?![A-Za-z])/g, "∑"],
+  [/\\prod(?![A-Za-z])/g, "∏"],
+  [/\\int(?![A-Za-z])/g, "∫"],
+  [/\\partial(?![A-Za-z])/g, "∂"],
+  [/\\nabla(?![A-Za-z])/g, "∇"],
+  [/\\forall(?![A-Za-z])/g, "∀"],
+  [/\\exists(?![A-Za-z])/g, "∃"],
+  [/\\notin(?![A-Za-z])/g, "∉"],
+  [/\\in(?![A-Za-z])/g, "∈"],
+  [/\\subseteq(?![A-Za-z])/g, "⊆"],
+  [/\\subset(?![A-Za-z])/g, "⊂"],
+  [/\\supseteq(?![A-Za-z])/g, "⊇"],
+  [/\\supset(?![A-Za-z])/g, "⊃"],
+  [/\\cup(?![A-Za-z])/g, "∪"],
+  [/\\cap(?![A-Za-z])/g, "∩"],
+  [/\\Leftrightarrow(?![A-Za-z])/g, "⇔"],
+  [/\\leftrightarrow(?![A-Za-z])/g, "↔"],
+  [/\\Rightarrow(?![A-Za-z])/g, "⇒"],
+  [/\\(?:rightarrow|to)(?![A-Za-z])/g, "→"],
+  [/\\Leftarrow(?![A-Za-z])/g, "⇐"],
+  [/\\leftarrow(?![A-Za-z])/g, "←"],
+  [/\\propto(?![A-Za-z])/g, "∝"],
+  [/\\perp(?![A-Za-z])/g, "⊥"],
+  [/\\parallel(?![A-Za-z])/g, "∥"],
+  [/\\angle(?![A-Za-z])/g, "∠"],
+  [/\\circ(?![A-Za-z])/g, "°"],
+  [
+    /\\(?:sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|sinh|cosh|tanh|ln|log|exp|lim|min|max|sup|inf|det|dim|arg|deg|gcd|Pr)(?![A-Za-z])/g,
+    (match) => match.slice(1),
+  ],
+  [/\\(?:left|right)(?![A-Za-z])/g, ""],
+  [/\\(?:,|;|:|!|quad|qquad)(?![A-Za-z])/g, " "],
+];
+
+/**
+ * Convert LaTeX math notation ($n$, \mu, \sigma^2, \bar{X}, \frac{a}{b}, etc.)
+ * into clean, readable Unicode text so UI never shows raw "$n$" or backslash commands.
+ */
+function cleanLatexMath(input) {
+  let text = String(input || "");
+  if (!text) return "";
+
+  for (const [pattern, replacement] of LATEX_SYMBOL_REPLACEMENTS) {
+    text = text.replace(pattern, replacement);
+  }
+
+  // Unwrap text/font commands: \text{abc}, \mathrm{abc}, \mathbf{abc}, \mathit{abc}
+  text = text.replace(
+    /\\(?:text|mathrm|mathbf|mathit|mathsf|mathtt|mathcal|mathbb|operatorname)\{([^{}]*)\}/g,
+    "$1",
+  );
+
+  // Convert subscripts before accents so \hat{\beta_1} -> \hat{β₁} -> β̂₁
+  text = text.replace(/\_\{([0-9+-=()]+)\}/g, (_, digits) =>
+    [...digits].map((ch) => SUBSCRIPT_DIGIT_MAP[ch] || ch).join(""),
+  );
+  text = text.replace(/\_\{([^{}]+)\}/g, "_$1");
+  text = text.replace(
+    /([A-Za-zΑ-Ωα-ω0-9)\]])\_([0-9])/g,
+    (_, base, digit) => `${base}${SUBSCRIPT_DIGIT_MAP[digit] || `_${digit}`}`,
+  );
+
+  // Convert superscripts: ^{2} -> ², ^2 -> ²
+  text = text.replace(/\^\{([0-9ni+-=()]+)\}/g, (_, chars) =>
+    [...chars].map((ch) => SUPERSCRIPT_CHAR_MAP[ch] || ch).join(""),
+  );
+  text = text.replace(/\^\{([^{}]+)\}/g, "^($1)");
+  text = text.replace(
+    /([A-Za-zΑ-Ωα-ω0-9₀-₉)\]])\^([0-9ni])/g,
+    (_, base, sup) => `${base}${SUPERSCRIPT_CHAR_MAP[sup] || `^${sup}`}`,
+  );
+
+  // Convert \bar{X}, \overline{X}, \hat{P}, \widehat{P}, \tilde{x}, \vec{v}
+  const applyCombiningAccent = (inner, combiningChar) => {
+    const trimmed = String(inner || "").trim();
+    if (!trimmed) return "";
+    return `${trimmed[0]}${combiningChar}${trimmed.slice(1)}`;
+  };
+  text = text.replace(/\\(?:bar|overline)\{([^{}]+)\}/g, (_, inner) =>
+    applyCombiningAccent(inner, "\u0304"),
+  );
+  text = text.replace(/\\(?:hat|widehat)\{([^{}]+)\}/g, (_, inner) =>
+    applyCombiningAccent(inner, "\u0302"),
+  );
+  text = text.replace(/\\(?:tilde|widetilde)\{([^{}]+)\}/g, (_, inner) =>
+    applyCombiningAccent(inner, "\u0303"),
+  );
+  text = text.replace(/\\vec\{([^{}]+)\}/g, (_, inner) =>
+    applyCombiningAccent(inner, "\u20d7"),
+  );
+
+  // Convert \frac{a}{b} (run twice for simple nested fractions)
+  for (let pass = 0; pass < 2; pass += 1) {
+    text = text.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, (_, num, den) => {
+      const cleanNum = num.trim();
+      const cleanDen = den.trim();
+      const simpleToken = /^[A-Za-zΑ-Ωα-ω0-9₀-₉⁰-⁹_.\u0300-\u036f]+$/;
+      const left = simpleToken.test(cleanNum) ? cleanNum : `(${cleanNum})`;
+      const right = simpleToken.test(cleanDen) ? cleanDen : `(${cleanDen})`;
+      return `${left}/${right}`;
+    });
+  }
+
+  // Convert \sqrt{x}
+  text = text.replace(/\\sqrt\{([^{}]+)\}/g, (_, inner) => {
+    const cleanInner = inner.trim();
+    return /^[A-Za-zΑ-Ωα-ω0-9₀-₉⁰-⁹]+$/.test(cleanInner)
+      ? `√${cleanInner}`
+      : `√(${cleanInner})`;
+  });
+
+  // Strip display math delimiters $$...$$, \[...\], \(...\)
+  text = text.replace(/\$\$\s*([\s\S]*?)\s*\$\$/g, "$1");
+  text = text.replace(/\\\[\s*([\s\S]*?)\s*\\\]/g, "$1");
+  text = text.replace(/\\\(\s*([\s\S]*?)\s*\\\)/g, "$1");
+
+  // Strip inline LaTeX math $...$ while preserving currency like "$100 and $200"
+  text = text.replace(/\$([^\n$]+?)\$/g, (fullMatch, inner) => {
+    const trimmed = inner.trim();
+    if (!trimmed) return fullMatch;
+    if (/^\d+(?:[.,]\d+)?\s+[A-Za-zÀ-ỹ]/.test(trimmed)) {
+      return fullMatch;
+    }
+    return trimmed;
+  });
+
+  return text;
+}
+
+const { normalizePuaAndLegacyGlyphs } = require("./textExtractService");
+
+/**
+ * Normalize Private Use Area (Wingdings/Symbol) characters from PDF/Word
+ * exports into standard Unicode arrows, bullets, and Symbol math glyphs.
+ */
+function cleanWingdingsAndControlChars(input) {
+  return normalizePuaAndLegacyGlyphs(input);
+}
+
+/**
+ * Strip the synthetic contextual prefix "[Tài liệu: ... | Lĩnh vực: ... | Mục: ...]"
+ * or "[Source: ...]" from a document chunk, repair legacy mid-word chunk boundaries,
+ * and return { section, content }.
+ */
+function parseChunkContentAndMeta(rawContent, chunkIndex = 0) {
+  let content = cleanWingdingsAndControlChars(rawContent)
+    .replace(/\r\n?/g, "\n")
+    .trim();
+  let section = null;
+
+  const headerMatch = content.match(/^\[((?:Tài liệu|Source):[^\]]+)\]\s*\n?/i);
+  const hadStructuredHeader = Boolean(headerMatch);
+  if (headerMatch) {
+    const headerInside = headerMatch[1];
+    const sectionMatch = headerInside.match(/Mục:\s*([^|\]]+)/i);
+    if (sectionMatch && sectionMatch[1]) {
+      section = sectionMatch[1].trim();
+    }
+    content = content.slice(headerMatch[0].length).trim();
+  }
+
+  // Repair legacy fixed-length chunks that were cut mid-word at the start or end
+  if (!hadStructuredHeader && content.length > 180) {
+    if (Number(chunkIndex) > 0 && /^[a-zà-ỹ]/.test(content)) {
+      const firstBoundary = content.search(
+        /(?:[.!?]\s+|\s+(?=(?:BÀI|Bảng|Chương|PHẦN|\d+\.|[IVXLC]+\s*[-–.])\s+[A-ZÀ-Ỹ]))/,
+      );
+      if (firstBoundary > 0 && firstBoundary < 180) {
+        content = content
+          .slice(firstBoundary)
+          .replace(/^[.!?:\s]+/, "")
+          .trim();
+      }
+    }
+
+    if (!/[.!?。！？)"”\]0-9]$/.test(content)) {
+      const lastSentenceEnd = Math.max(
+        content.lastIndexOf(". "),
+        content.lastIndexOf(".\n"),
+        content.lastIndexOf("! "),
+        content.lastIndexOf("? "),
+        content.lastIndexOf(") "),
+      );
+      if (lastSentenceEnd > content.length * 0.55) {
+        content = content.slice(0, lastSentenceEnd + 1).trim();
+      }
+    }
+  }
+
+  return {
+    section,
+    content: cleanLatexMath(content).trim(),
+  };
+}
+
+/**
+ * Split a document chunk into complete, self-contained paragraph/section blocks
+ * so headings and their bullet points stay together as one coherent excerpt.
+ * Also reconstructs structure for legacy single-line PDF chunks.
+ */
+function splitChunkIntoCompleteParagraphs(cleanText) {
+  let normalized = String(cleanText || "").replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return [];
+
+  // If a legacy PDF chunk collapsed all newlines into a single line, restore breaks
+  // before major headings (BÀI, Bảng, I-, 1. Title) and bullet items (- Title)
+  if (!normalized.includes("\n") && normalized.length > 260) {
+    normalized = normalized
+      .replace(
+        /\s+(?=(?:BÀI\s+\d+|Bảng\s+\d+|Chương\s+\d+|PHẦN\s+[IVXLC\d]+|[IVXLC]+\s*[-–.]\s+[A-ZÀ-Ỹ]))/g,
+        "\n\n",
+      )
+      .replace(/\s+(?=\d+\.\s+[A-ZÀ-Ỹ])/g, "\n\n")
+      .replace(/\s+(?=-\s+[A-ZÀ-Ỹ])/g, "\n");
+  }
+
+  const rawBlocks = normalized
+    .split(/\n{2,}/)
+    .map((block) => block.trim())
+    .filter(Boolean);
+
+  const mergedBlocks = [];
+  for (let i = 0; i < rawBlocks.length; i += 1) {
+    const current = rawBlocks[i];
+    const prev = mergedBlocks[mergedBlocks.length - 1];
+
+    const isBulletOrSubItem = /^(?:[-+•*▪◦]|\d+[.)]|[a-z][.)])\s+/i.test(current);
+    const prevEndsWithColonOrShortHeading =
+      prev &&
+      (prev.endsWith(":") ||
+        (prev.length < 95 && !/[.!?。！？]$/.test(prev)));
+
+    if (
+      prev &&
+      (prevEndsWithColonOrShortHeading ||
+        (isBulletOrSubItem && prev.length < 420))
+    ) {
+      mergedBlocks[mergedBlocks.length - 1] = `${prev}\n${current}`;
+    } else {
+      mergedBlocks.push(current);
+    }
+  }
+
+  // Filter out standalone document title banners if there are substantive paragraphs
+  const substantive = mergedBlocks.filter(
+    (block) => block.length >= 60 || mergedBlocks.length === 1,
+  );
+  return substantive.length > 0 ? substantive : mergedBlocks;
+}
+
+/**
+ * Select the most relevant complete verbatim paragraph(s) from the retrieved
+ * document chunks to serve as direct proof/evidence for the answer.
+ */
+function extractGroundedEvidence(question, answer, chunks) {
+  if (!Array.isArray(chunks) || chunks.length === 0) return [];
+
+  const validChunks = chunks.filter(
+    (chunk) =>
+      chunk &&
+      typeof chunk.content === "string" &&
+      chunk.content.trim().length > 0 &&
+      Number(chunk.chunk_index) !== -1 &&
+      chunk.document_title !== "StudyHub database metadata",
+  );
+  if (validChunks.length === 0) return [];
+
+  const extractTerms = (str) =>
+    String(str || "")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, " ")
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter((t) => t.length >= 2);
+
+  const questionTerms = [...new Set(extractTerms(question))];
+  const answerTerms = [...new Set(extractTerms(answer))].slice(0, 40);
+
+  const scoreOverlap = (text, terms) => {
+    if (!terms.length || !text) return 0;
+    const lower = text.toLowerCase();
+    let hits = 0;
+    for (const term of terms) {
+      if (lower.includes(term)) hits += 1;
+    }
+    return hits / terms.length;
+  };
+
+  const candidates = [];
+  validChunks.forEach((chunk, chunkRank) => {
+    const { section, content } = parseChunkContentAndMeta(
+      chunk.content,
+      chunk.chunk_index,
+    );
+    if (!content) return;
+
+    const paragraphs = splitChunkIntoCompleteParagraphs(content);
+    const baseSimilarity = Math.max(
+      0.2,
+      Math.min(1, Number(chunk.similarity || 0.7)),
+    );
+    const rankBonus = Math.max(0, (5 - chunkRank) * 0.03);
+
+    paragraphs.forEach((paragraph, pIndex) => {
+      const qScore = scoreOverlap(paragraph, questionTerms);
+      const aScore = scoreOverlap(paragraph, answerTerms);
+      const lengthBonus =
+        paragraph.length >= 80 && paragraph.length <= 750 ? 0.08 : 0;
+      const totalScore =
+        baseSimilarity * 0.3 +
+        qScore * 0.45 +
+        aScore * 0.25 +
+        rankBonus +
+        lengthBonus -
+        pIndex * 0.01;
+
+      candidates.push({
+        documentId: chunk.document_id || null,
+        documentTitle: String(chunk.document_title || "Uploaded document")
+          .replace(/[\r\n]+/g, " ")
+          .trim(),
+        section: section || null,
+        excerpt: paragraph,
+        chunkIndex: chunk.chunk_index ?? 0,
+        similarity: baseSimilarity,
+        score: totalScore,
+      });
+    });
+  });
+
+  if (candidates.length === 0) return [];
+
+  candidates.sort((a, b) => b.score - a.score);
+
+  const selected = [];
+  const seenKeys = new Set();
+  const uniqueDocCount = new Set(
+    candidates.map((c) => String(c.documentId || c.documentTitle)),
+  ).size;
+  const maxItems = uniqueDocCount > 1 ? Math.min(2, uniqueDocCount) : 1;
+
+  for (const item of candidates) {
+    if (selected.length >= maxItems) break;
+    const dedupeKey = item.excerpt
+      .toLowerCase()
+      .replace(/\s+/g, " ")
+      .slice(0, 120);
+    if (seenKeys.has(dedupeKey)) continue;
+
+    // When multiple documents are queried, prefer covering distinct documents first
+    if (
+      uniqueDocCount > 1 &&
+      selected.some(
+        (s) =>
+          String(s.documentId || s.documentTitle) ===
+          String(item.documentId || item.documentTitle),
+      )
+    ) {
+      continue;
+    }
+
+    seenKeys.add(dedupeKey);
+    selected.push(item);
+  }
+
+  return selected;
+}
+
+/**
+ * Append the verbatim document evidence section to the cleaned AI answer so that
+ * it is persisted in chat history, copyable, and parsed into a visual Evidence Card in UI.
+ */
+function formatAnswerWithEvidence(answer, evidenceItems, question = "") {
+  const cleanAnswer = String(answer || "").trim();
+  if (!cleanAnswer || !Array.isArray(evidenceItems) || evidenceItems.length === 0) {
+    return cleanAnswer;
+  }
+
+  if (
+    /📖\s*(?:Chứng cứ trích dẫn từ tài liệu|Verbatim Evidence from Document)/i.test(
+      cleanAnswer,
+    )
+  ) {
+    return cleanAnswer;
+  }
+
+  const isVietnamese =
+    /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(
+      `${question} ${cleanAnswer}`,
+    );
+  const header = isVietnamese
+    ? "📖 Chứng cứ trích dẫn từ tài liệu:"
+    : "📖 Verbatim Evidence from Document:";
+
+  const blocks = evidenceItems.map((item) => {
+    const sourceLabel = item.section
+      ? `${item.documentTitle} — ${item.section}`
+      : item.documentTitle;
+    return `• [${sourceLabel}]\n"${item.excerpt}"`;
+  });
+
+  return `${cleanAnswer}\n\n---\n${header}\n${blocks.join("\n\n")}`;
+}
+
 /**
  * Answer a question using retrieved document chunks.
  */
 function removeChunkReferences(answer) {
-  return String(answer || "")
+  const stripped = String(answer || "")
     .replace(
       /(?:^|\n)\s*(?:this\s+(?:answer|response)|the\s+answer|support(?:ing)?\s+evidence)\s+(?:is\s+)?(?:supported|grounded|based)\s+by\s+\*{0,2}chunks?\s*\d+(?:\s*(?:,|and)\s*\d+)*\*{0,2}\s*\.?\s*(?=\n|$)/gim,
       "\n",
@@ -299,7 +1267,9 @@ function removeChunkReferences(answer) {
       /\s*\(?\[?\*{0,2}(?:source:\s*)?chunks?\s*\d+(?:\s*(?:,|and)\s*\d+)*\*{0,2}\]?\)?\s*\.?/gi,
       "",
     )
-    .replace(/\*+/g, "")
+    .replace(/\*+/g, "");
+
+  return cleanLatexMath(stripped)
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
@@ -327,6 +1297,7 @@ Rules:
 - If outside knowledge is useful, clearly distinguish it from information found in the supplied context. Never invent document-specific facts.
 - If the context is incomplete, state the specific limitation and still answer the parts that can reasonably be answered instead of using a fixed refusal.
 - Answer clearly in the same language as the user's question, without exposing chunk numbers, similarity values, retrieval metadata, or other implementation details.
+- Format mathematical variables, subscripts, superscripts, and equations using clean readable text and standard Unicode characters (such as n, N, μ, σ², X̄, P̂, ≥, ≤, ≠, ±, √, n₁ > n₂, a/b). Never wrap variables or formulas in LaTeX dollar signs ($...$ or $$...$$) or raw LaTeX backslash commands.
 
 Question:
 ${question}
@@ -336,14 +1307,17 @@ ${context}
 `;
 
   const answer = await generateText(prompt);
-  return removeChunkReferences(answer);
+  const cleanedAnswer = removeChunkReferences(answer);
+  const evidenceItems = extractGroundedEvidence(question, cleanedAnswer, chunks);
+  return formatAnswerWithEvidence(cleanedAnswer, evidenceItems, question);
 }
 
 /**
  * Answer a general-knowledge question without pretending that the answer came
  * from the user's uploaded sources. Detailed study help remains document-led.
  */
-async function answerGeneralQuestion(question) {
+async function answerGeneralQuestion(question, options = {}) {
+  const hasDocuments = Boolean(options && options.hasDocuments);
   const prompt = `
 You are StudyHub Assistant answering a general-knowledge question that does not require the user's uploaded documents.
 
@@ -352,14 +1326,14 @@ Rules:
 - Give a useful but brief answer: at most 3 short sentences and about 80 words.
 - Do not claim that the answer came from the user's files or libraries.
 - Do not add citations or invent precise facts when uncertain.
-- End with one short sentence in the same language telling the user to upload a relevant file if they want a more detailed answer.
-- Return plain text without Markdown headings or bold formatting.
+${hasDocuments ? "- Since the user is already in a study workspace with documents, do not tell them to upload a file." : "- If the question is about an academic topic, you may briefly note they can upload study documents for deeper help; omit this note for greetings and casual chit-chat."}
+- Return plain text without Markdown headings, bold formatting, or LaTeX dollar signs ($...$). Use clean Unicode characters for math symbols.
 
 User question:
 ${String(question || "").slice(0, CHAT_CLASSIFICATION_MAX_CHARS)}
 `;
 
-  return String(await generateText(prompt)).trim();
+  return cleanLatexMath(String(await generateText(prompt)).trim()).trim();
 }
 
 /**
@@ -367,16 +1341,27 @@ ${String(question || "").slice(0, CHAT_CLASSIFICATION_MAX_CHARS)}
  * of hard-coded phrases in the API. Database values are still calculated by
  * the backend so the model never invents counts, sizes, names, or dates.
  */
-async function classifyChatQuestion(question) {
+async function classifyChatQuestion(question, options = {}) {
+  const trimmedQuestion = String(question || "")
+    .trim()
+    .slice(0, CHAT_CLASSIFICATION_MAX_CHARS);
+  const hasDocuments = Boolean(options && options.hasDocuments);
+  const cacheKey = `${hasDocuments ? "doc:" : "nodoc:"}${trimmedQuestion.toLowerCase()}`;
+  const cachedRoute = getCachedEntry(chatClassificationCache, cacheKey);
+  if (cachedRoute) {
+    return cachedRoute;
+  }
+
   const prompt = `
 You are an intent router for StudyHub, a document-learning application.
+${hasDocuments ? "Context: The user currently has study documents selected in their workspace." : "Context: No study documents are currently selected."}
 
 Classify the user's question into exactly one intent:
 - FLASHCARD: the user asks to create, generate, make, or build flashcards, study cards, or quiz-style review cards from uploaded material.
-- CONTENT: answering requires reading the content of uploaded documents.
+- CONTENT: answering requires reading the content of uploaded documents, or the user asks concept/subject/academic questions while studying their documents.
 - METADATA: answering only requires database information about libraries or files.
 - MIXED: answering requires both document content and database metadata.
-- GENERAL: a general-knowledge question that can be answered briefly without reading uploaded documents or querying StudyHub metadata.
+- GENERAL: conversational chit-chat, greetings, bot identity, or questions completely unrelated to studying or documents (e.g. "hi", "how are you", "what is today's weather")${!hasDocuments ? ", or general questions when no document is selected" : ""}.
 
 For CONTENT or MIXED, also choose one content mode:
 - OVERVIEW: the user asks for a summary, outline, study guide, key ideas, core concepts, or a holistic evaluation of the document such as its difficulty, complexity, quality, completeness, suitability, or expected workload.
@@ -405,10 +1390,10 @@ Return JSON only in this exact shape:
 Do not answer the question. Infer meaning from any language and wording.
 
 User question:
-${String(question || "").slice(0, CHAT_CLASSIFICATION_MAX_CHARS)}
+${trimmedQuestion}
 `;
 
-  const result = extractJson(await generateText(prompt));
+  const result = extractJson(await generateText(prompt, { json: true }));
   const allowedIntents = new Set([
     "FLASHCARD",
     "CONTENT",
@@ -426,10 +1411,10 @@ ${String(question || "").slice(0, CHAT_CLASSIFICATION_MAX_CHARS)}
   const metadataScope = String(result.metadataScope || "").toUpperCase();
   const contentMode = String(result.contentMode || "").toUpperCase();
   const overviewRequested = /\b(summar(?:y|ize|ise)|overview|outline|study\s+guide|key\s+(?:ideas|insights|points)|core\s+concepts?)\b|t[oó]m\s+t[aắ]t|t[oổ]ng\s+quan|[ýy]\s+ch[ií]nh|kh[aá]i\s+qu[aá]t/iu.test(
-    String(question || ""),
+    trimmedQuestion,
   );
 
-  return {
+  const classified = {
     intent,
     metadataScope: allowedMetadataScopes.has(metadataScope)
       ? metadataScope
@@ -444,6 +1429,9 @@ ${String(question || "").slice(0, CHAT_CLASSIFICATION_MAX_CHARS)}
           : "SEARCH"
         : "NONE",
   };
+
+  setCachedEntry(chatClassificationCache, cacheKey, classified, CHAT_CLASSIFICATION_CACHE_TTL_MS);
+  return classified;
 }
 
 /**
@@ -474,7 +1462,7 @@ Metadata JSON:
 ${JSON.stringify(metadataContext)}
 `;
 
-  return String(await generateText(prompt)).trim();
+  return cleanLatexMath(String(await generateText(prompt)).trim()).trim();
 }
 
 /**
@@ -519,6 +1507,7 @@ Rules:
 - Write every question and answer in the document's primary language. For bilingual documents, use the language that is most prominent in the source content.
 - Ensure questions and answers cover distinct, diverse concepts without duplicate content.
 - Keep answers clear and concise.
+- Format any mathematical symbols or formulas using clean readable text and Unicode characters (e.g., n, N, μ, σ², ≥, ≤) rather than LaTeX dollar signs ($...$).
 - Use only the document content.
 - Do not invent information.
 
@@ -529,8 +1518,18 @@ Document content:
 ${content}
 `;
 
-  const resultText = await generateText(prompt);
-  const cards = extractJson(resultText);
+  const resultText = await generateText(prompt, {
+    json: true,
+    jsonType: "array",
+  });
+  const parsed = extractJson(resultText);
+  const cards = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.flashcards)
+      ? parsed.flashcards
+      : Array.isArray(parsed?.cards)
+        ? parsed.cards
+        : null;
 
   if (!Array.isArray(cards)) {
     throw new Error("AI flashcard result must be a JSON array.");
@@ -540,8 +1539,8 @@ ${content}
     .filter((card) => card.question && card.answer)
     .slice(0, MAX_GENERATED_FLASHCARDS)
     .map((card) => ({
-      question: String(card.question).trim(),
-      answer: String(card.answer).trim(),
+      question: cleanLatexMath(String(card.question)).trim(),
+      answer: cleanLatexMath(String(card.answer)).trim(),
     }));
 }
 
@@ -555,11 +1554,54 @@ async function analyzeDocumentForUpload(
     0,
     DOCUMENT_ANALYSIS_MAX_CHARS,
   );
+  const normalizedTags = (Array.isArray(userTags) ? userTags : [])
+    .map((t) => String(t || "").trim())
+    .filter(Boolean);
+
+  // Content + tags fingerprint to reuse analysis between suggestDocumentTags, uploadDocuments, and classifyDocumentHierarchicalTags
+  const baseDocHash = crypto
+    .createHash("sha256")
+    .update(`${originalName || ""}::${sampleText}`)
+    .digest("hex");
+  const fullCacheKey = `${baseDocHash}::${normalizedTags.join("|").toLowerCase()}`;
+
+  const exactCached = getCachedEntry(documentAnalysisCache, fullCacheKey);
+  if (exactCached) {
+    return exactCached;
+  }
+
+  // If we already analyzed this exact document with userTags=[] (e.g. during suggestDocumentTags)
+  // and now the caller only needs hierarchicalTags (userTags=[]) or only picked AI-suggested tags:
+  const baseCached = getCachedEntry(documentAnalysisCache, `${baseDocHash}::`);
+  if (baseCached && normalizedTags.length > 0) {
+    const suggestedSet = new Set(
+      (baseCached.aiRecommendedTags || []).map((t) =>
+        (String(t).startsWith("#") ? String(t) : `#${t}`).toLowerCase(),
+      ),
+    );
+    const allPreApproved = normalizedTags.every((t) => {
+      const formatted = (t.startsWith("#") ? t : `#${t}`).toLowerCase();
+      return suggestedSet.has(formatted);
+    });
+
+    if (allPreApproved) {
+      return {
+        ...baseCached,
+        isValid: true,
+        tagValidations: normalizedTags.map((t) => ({
+          tag: t,
+          isValid: true,
+          recommendedReplacement: t.startsWith("#") ? t : `#${t}`,
+          reason: "",
+        })),
+      };
+    }
+  }
 
   const prompt = `You are an expert academic document classifier and analysis system for students on AI StudyHub.
 Original filename: "${originalName}"
 Document content (first ${DOCUMENT_ANALYSIS_MAX_CHARS} chars): "${sampleText}"
-User input hashtags: ${JSON.stringify(userTags)}
+User input hashtags: ${JSON.stringify(normalizedTags)}
 
 Your primary goal is to analyze the document's academic content and classify it with high precision into a 3-level educational hierarchy to help students organize and search their study materials effectively.
 
@@ -600,7 +1642,10 @@ MUST return strictly in the following JSON format:
 }`;
 
   try {
-    const responseText = await generateText(prompt);
+    const responseText = await generateText(prompt, {
+      json: true,
+      task: "analysis",
+    });
     const result = extractJson(responseText);
 
     const tagValidations = (result.tagValidations || []).map((v) => {
@@ -650,7 +1695,7 @@ MUST return strictly in the following JSON format:
     const level2 = hTags.level2 || hTags.level_2 ? String(hTags.level2 || hTags.level_2).trim() : null;
     const level3 = level2 && (hTags.level3 || hTags.level_3) ? String(hTags.level3 || hTags.level_3).trim() : null;
 
-    return {
+    const analysisPayload = {
       isValid,
       tagValidations,
       aiRecommendedTags,
@@ -665,6 +1710,13 @@ MUST return strictly in the following JSON format:
         suspicious_text: extractedWords,
       },
     };
+
+    setCachedEntry(documentAnalysisCache, fullCacheKey, analysisPayload, ANALYSIS_CACHE_TTL_MS);
+    if (normalizedTags.length === 0) {
+      setCachedEntry(documentAnalysisCache, `${baseDocHash}::`, analysisPayload, ANALYSIS_CACHE_TTL_MS);
+    }
+
+    return analysisPayload;
   } catch (error) {
     console.error("Error in analyzeDocumentForUpload:", error);
     if (options.throwOnError) {
@@ -686,6 +1738,11 @@ MUST return strictly in the following JSON format:
   }
 }
 
+/**
+ * Create embeddings for an array of chunks using Gemini's native batch embedding API.
+ * Sends up to EMBEDDING_BATCH_SIZE (default 50) chunks per single HTTP request,
+ * falling back to individual requests only if a batch fails with a non-quota error.
+ */
 async function createBatchEmbeddings(chunks, mode = "document") {
   if (!Array.isArray(chunks) || chunks.length === 0) return [];
 
@@ -702,7 +1759,33 @@ async function createBatchEmbeddings(chunks, mode = "document") {
         setTimeout(resolve, EMBEDDING_BATCH_DELAY_MS),
       );
     }
+
     const batch = chunks.slice(i, i + EMBEDDING_BATCH_SIZE);
+
+    try {
+      const batchEmbeddings = await createNativeEmbeddingBatch(batch, mode);
+      for (let j = 0; j < batchEmbeddings.length; j += 1) {
+        results[i + j] = batchEmbeddings[j];
+      }
+      continue;
+    } catch (batchErr) {
+      const isQuota =
+        String(batchErr?.message || "").toLowerCase().includes("quota") ||
+        Number(batchErr?.status || batchErr?.statusCode) === 429;
+      if (isQuota) {
+        console.warn(
+          `[Gemini Embedding] Quota unavailable on batch starting at chunk ${i + 1}/${chunks.length}. Remaining chunks will stay pending for a later retry.`,
+        );
+        quotaCircuitOpen = true;
+        break;
+      }
+
+      console.warn(
+        `[Gemini Embedding] Batch call failed (${batchErr.message}); falling back to per-chunk embedding for batch ${i + 1}-${i + batch.length}.`,
+      );
+    }
+
+    // Fallback: process chunks in this failed batch individually
     for (let j = 0; j < batch.length; j += 1) {
       if (j > 0) {
         await new Promise((resolve) =>
@@ -732,6 +1815,7 @@ async function createBatchEmbeddings(chunks, mode = "document") {
       }
     }
   }
+
   return results;
 }
 
@@ -759,7 +1843,12 @@ async function classifyDocumentHierarchicalTags(
 }
 
 module.exports = {
+  cleanLatexMath,
+  parseChunkContentAndMeta,
+  extractGroundedEvidence,
+  formatAnswerWithEvidence,
   removeChunkReferences,
+  generateText,
   createEmbedding,
   createBatchEmbeddings,
   toVectorLiteral,
@@ -772,4 +1861,3 @@ module.exports = {
   analyzeDocumentForUpload,
   classifyDocumentHierarchicalTags,
 };
-

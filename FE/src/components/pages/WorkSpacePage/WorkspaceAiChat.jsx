@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { chatWithDocument } from "../../../utils/aiApi.js";
+import { formatAiMessageText } from "../../../utils/aiTextFormatter.js";
 import "./WorkspaceAiChat.css";
 
 const STARTERS = [
@@ -53,7 +54,11 @@ export default function WorkspaceAiChat({
     approvedDocuments.length > 0 && selectedIds.length === approvedDocuments.length;
 
   useEffect(() => {
-    const availableIds = new Set(approvedDocuments.map((document) => String(document.id)));
+    const availableIds = new Set(
+      documents
+        .filter((document) => String(document.status || "").toUpperCase() === "APPROVED")
+        .map((document) => String(document.id)),
+    );
     setSelectedIds((current) => current.filter((id) => availableIds.has(String(id))));
   }, [documents]);
 
@@ -96,8 +101,8 @@ export default function WorkspaceAiChat({
 
     try {
       const result = await chatWithDocument({
-        documentId: selectedIds[0],
-        selectedDocIds: selectedIds,
+        scope: "SELECTED",
+        documentIds: selectedIds,
         question: trimmedQuestion,
       });
       setMessages((current) => [
@@ -205,7 +210,11 @@ export default function WorkspaceAiChat({
               {messages.map((message) => (
                 <article className={`workspace_ai_message ${message.role}`} key={message.id}>
                   <span>{message.role === "ai" ? "AI" : "You"}</span>
-                  <p>{message.text}</p>
+                  <p>
+                    {message.role === "ai"
+                      ? formatAiMessageText(message.text)
+                      : message.text}
+                  </p>
                 </article>
               ))}
               {isSending && <div className="workspace_ai_typing">AI is reading your sources...</div>}

@@ -101,7 +101,7 @@ exports.checkUsername = async (req, res) => {
             .single();
 
         return res.status(200).json({ exists: !!existingUser });
-    } catch (error) {
+    } catch {
         res.status(500).json({ error: 'Database check failed' });
     }
 };
@@ -116,7 +116,7 @@ exports.completeSetup = async (req, res) => {
         let payload;
         try {
             payload = jwt.verify(setupToken, process.env.JWT_SECRET);
-        } catch (tokenError) {
+        } catch {
             return res.status(401).json({
                 status: "error",
                 message: "OTP verification session is invalid or has expired."

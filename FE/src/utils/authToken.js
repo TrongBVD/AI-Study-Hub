@@ -82,11 +82,6 @@ export function getTokenExpiryMs(token) {
   return payload?.exp ? payload.exp * 1000 : null;
 }
 
-export function clearAccessToken() {
-  localStorage.removeItem("accessToken");
-  sessionStorage.removeItem("accessToken");
-}
-
 export function isTokenValid(token) {
   const expiryMs = getTokenExpiryMs(token);
   return Boolean(expiryMs && expiryMs > Date.now());

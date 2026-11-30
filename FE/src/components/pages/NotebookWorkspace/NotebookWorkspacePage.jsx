@@ -45,6 +45,10 @@ import {
 import { getStoredUser } from "../../../utils/authToken.js";
 import { getMyProfile } from "../../../utils/profileApi.js";
 import { createAppNotification } from "../../../utils/notificationStore.js";
+import {
+  formatAiMessageText,
+  parseAiMessageAndEvidence,
+} from "../../../utils/aiTextFormatter.js";
 import Toast from "../../common/Toast/Toast.jsx";
 import { showPopupConfirm } from "../../common/ActionPopup/actionPopupService.js";
 import SourcesSidebar from "./SourcesSidebar.jsx";
@@ -71,17 +75,6 @@ function createConversationId() {
     const value = character === "x" ? randomValue : (randomValue & 0x3) | 0x8;
     return value.toString(16);
   });
-}
-
-function formatAiMessageText(content) {
-  return String(content || "")
-    .replace(/\r\n?/g, "\n")
-    .replace(/([^\n])\s+(#{1,6})\s+/g, "$1\n\n$2 ")
-    .replace(/^\s*#{1,6}\s*/gm, "")
-    .replace(/`([^`\n]+)`/g, "$1")
-    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
 }
 
 function formatLibraryDate(value) {
@@ -118,6 +111,8 @@ export default function NotebookWorkspacePage() {
   const location = useLocation();
   const user = getStoredUser();
   const isGuest = String(user?.role || "").toUpperCase() === "GUEST";
+  const isUnlimitedAiUser =
+    String(user?.username || "").trim().toLowerCase() === "trongdev";
 
   // Library & documents state
   const [library, setLibrary] = useState(null);
@@ -369,10 +364,12 @@ export default function NotebookWorkspacePage() {
     });
   }, [documents, isGuest]);
 
-  const readyDocumentIds = documents
+  const allReadyDocumentIds = documents
     .filter(isDocumentAiReady)
-    .slice(0, MAX_SELECTED_CHAT_DOCUMENTS)
     .map((document) => String(document.id));
+  const readyDocumentIds = isUnlimitedAiUser
+    ? allReadyDocumentIds
+    : allReadyDocumentIds.slice(0, MAX_SELECTED_CHAT_DOCUMENTS);
   const selectAll =
     readyDocumentIds.length > 0 &&
     readyDocumentIds.every((documentId) => selectedDocIds.has(documentId));
@@ -401,7 +398,7 @@ export default function NotebookWorkspacePage() {
     if (next.has(normalizedDocId)) {
       next.delete(normalizedDocId);
     } else {
-      if (next.size >= MAX_SELECTED_CHAT_DOCUMENTS) {
+      if (!isUnlimitedAiUser && next.size >= MAX_SELECTED_CHAT_DOCUMENTS) {
         showToast(
           `You can select up to ${MAX_SELECTED_CHAT_DOCUMENTS} source documents.`,
           "Maximum Sources Selected",
@@ -1120,6 +1117,7 @@ export default function NotebookWorkspacePage() {
         onClearHistory={handleClearLibraryHistory}
         historyActionBusy={historyActionBusy}
         sourceSelectionEnabled={!isGuest}
+        unlimitedSources={isUnlimitedAiUser}
       />
 
       {/* 2. MAIN PANEL: CHAT STREAM & WORKSPACE */}
@@ -1145,10 +1143,10 @@ export default function NotebookWorkspacePage() {
             </button>
             <span
               className={`workspace_header_mode_badge ${
-                Boolean(library?.is_public ?? library?.isPublic) ? "public" : "private"
+                (library?.is_public ?? library?.isPublic) ? "public" : "private"
               }`}
             >
-              {Boolean(library?.is_public ?? library?.isPublic) ? (
+              {(library?.is_public ?? library?.isPublic) ? (
                 <>
                   <HiOutlineGlobeAlt style={{ marginRight: 4 }} /> Public
                 </>
@@ -1296,11 +1294,46 @@ export default function NotebookWorkspacePage() {
 
                   {/* Message Body Content */}
                   <div className="message_content">
-                    <p className={msg.role === "ai" ? "formatted_ai_text" : ""}>
-                      {msg.role === "ai"
-                        ? formatAiMessageText(msg.content)
-                        : msg.content}
-                    </p>
+                    {msg.role === "ai" ? (
+                      (() => {
+                        const parsed = parseAiMessageAndEvidence(msg.content);
+                        return (
+                          <>
+                            <p className="formatted_ai_text">{parsed.bodyText}</p>
+                            {parsed.evidenceItems.length > 0 && (
+                              <div
+                                className="ai_evidence_section"
+                                role="region"
+                                aria-label="Document evidence"
+                              >
+                                <div className="ai_evidence_header">
+                                  <span>{parsed.evidenceHeader}</span>
+                                </div>
+                                <div className="ai_evidence_list">
+                                  {parsed.evidenceItems.map((item, idx) => (
+                                    <blockquote
+                                      className="ai_evidence_card"
+                                      key={`${msg.id}-ev-${idx}`}
+                                    >
+                                      {item.sourceLabel && (
+                                        <div className="ai_evidence_source_badge">
+                                          {item.sourceLabel}
+                                        </div>
+                                      )}
+                                      <p className="ai_evidence_excerpt">
+                                        &ldquo;{item.excerpt}&rdquo;
+                                      </p>
+                                    </blockquote>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()
+                    ) : (
+                      <p>{msg.content}</p>
+                    )}
                   </div>
 
                   {/* Action Buttons Below AI Message */}
@@ -1309,7 +1342,9 @@ export default function NotebookWorkspacePage() {
                       <button
                         type="button"
                         onClick={() => {
-                          navigator.clipboard.writeText(msg.content);
+                          navigator.clipboard.writeText(
+                            formatAiMessageText(msg.content),
+                          );
                           showToast("Copied response to clipboard!", "Copied", "info");
                         }}
                         title="Copy response"

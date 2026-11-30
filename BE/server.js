@@ -118,8 +118,20 @@ app.use('/api/profile', profileRoutes);
 app.use('/api/issues', issueReportRoutes);
 
 // Health check
+const { pingDatabase, startDatabaseKeepalive } = require('./src/services/databaseKeepaliveService');
+
 app.get('/', (req, res) => {
     res.send('AI StudyHub Backend is running.');
+});
+
+app.get('/api/health', async (req, res) => {
+    const dbStatus = await pingDatabase({ maxRetries: 1 });
+    const statusCode = dbStatus.healthy ? 200 : 503;
+    res.status(statusCode).json({
+        status: dbStatus.healthy ? 'ok' : 'degraded',
+        timestamp: new Date().toISOString(),
+        database: dbStatus,
+    });
 });
 
 // ─── 6. Start server ──────────────────────────────────────────────────────────
@@ -128,6 +140,7 @@ const PORT = process.env.PORT || 5000;
 if (process.env.NODE_ENV !== 'production' || require.main === module) {
     app.listen(PORT, () => {
         console.log(`[🚀 Server] Listening at http://localhost:${PORT}`);
+        startDatabaseKeepalive();
     });
 }
 

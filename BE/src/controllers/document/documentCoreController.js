@@ -28,7 +28,6 @@ const {
 
 const BUCKET = process.env.SUPABASE_DOCUMENT_BUCKET || "documents";
 const WAITING_BUCKET = process.env.SUPABASE_DOCUMENT_WAITING_ADMIN_APPROVED || "document_waiting_admin";
-const { createActivityLog } = require("../../services/activityLogService");
 const {
   notifyDocumentUploaded,
   notifyDocumentTaggingFailed,
@@ -84,20 +83,6 @@ function getTaggingErrorMessage(error) {
   return error?.message || "The AI could not generate tags for this file.";
 }
 
-function isMissingTaggingColumnError(error) {
-  if (!error) return false;
-  const code = String(error.code || "");
-  const message = String(error.message || "").toLowerCase();
-  return (
-    code === "42703" ||
-    code === "PGRST204" ||
-    message.includes("tagging_status") ||
-    message.includes("tagging_error") ||
-    message.includes("tagging_updated_at") ||
-    message.includes("tagging_")
-  );
-}
-
 async function updateDocumentTaggingState(
   documentId,
   taggingStatus,
@@ -113,10 +98,6 @@ async function updateDocumentTaggingState(
     .eq("id", documentId);
 
   if (error) {
-    if (isMissingTaggingColumnError(error)) {
-      console.warn("tagging_status/tagging_error columns missing from documents table, skipping state update");
-      return;
-    }
     throw error;
   }
 }
@@ -219,7 +200,60 @@ async function processDocumentWithAI(
 
     const status = overrideStatus || "APPROVED";
     const aiRejectReason = overrideRejectReason || null;
-    const chunks = splitTextIntoChunks(extractedText);
+    const updatePayload = {
+      status,
+      ai_reject_reason: aiRejectReason,
+    };
+
+    const { data: docInfo } = await supabase
+      .from("documents")
+      .select("title")
+      .eq("id", documentId)
+      .maybeSingle();
+
+    const canonicalTitle =
+      taggingContext?.documentTitle || docInfo?.title || file?.originalname || null;
+
+    let taggingStatus = "COMPLETED";
+    let resolvedHierarchicalTags = preclassifiedTags || null;
+
+    // Resolve and persist the 3-level hierarchy BEFORE chunking so every stored
+    // chunk receives canonical [Tài liệu | Lĩnh vực | Mục] contextual prefixes.
+    try {
+      const classification =
+        preclassifiedTags ||
+        (await classifyDocumentHierarchicalTags(
+          extractedText,
+          canonicalTitle || "Document",
+          { throwOnError: true },
+        ));
+      const linkedTags = await ensureAndLinkDocumentTags(
+        documentId,
+        classification,
+        {
+          throwOnError: true,
+        },
+      );
+      if (linkedTags) {
+        resolvedHierarchicalTags = {
+          level1: linkedTags.level1,
+          level2: linkedTags.level2,
+          level3: linkedTags.level3,
+        };
+      } else if (classification) {
+        resolvedHierarchicalTags = classification;
+      }
+      await updateDocumentTaggingState(documentId, "COMPLETED");
+    } catch (tagErr) {
+      console.warn("3-level document tagging warning:", tagErr.message);
+      taggingStatus = "FAILED";
+      await markDocumentTaggingFailed(documentId, tagErr, taggingContext);
+    }
+
+    const chunks = splitTextIntoChunks(extractedText, {
+      documentTitle: canonicalTitle,
+      hierarchicalTags: resolvedHierarchicalTags,
+    });
 
     if (chunks.length === 0) {
       await markDocumentTaggingFailed(
@@ -243,55 +277,39 @@ async function processDocumentWithAI(
       };
     }
 
-    const updatePayload = {
-      status,
-      ai_reject_reason: aiRejectReason,
-    };
-
     await updateDocumentProcessingResult(
       documentId,
       updatePayload,
       taggingContext,
     );
 
-    let taggingStatus = "COMPLETED";
-
-    // Persist the hierarchy strictly. A tagging failure must be visible to the
-    // user instead of being silently treated as a successful upload.
-    try {
-      const { data: docInfo } = await supabase
-        .from("documents")
-        .select("title")
-        .eq("id", documentId)
-        .maybeSingle();
-
-      const classification =
-        preclassifiedTags ||
-        (await classifyDocumentHierarchicalTags(
-          extractedText,
-          docInfo?.title || "Document",
-          { throwOnError: true },
-        ));
-      await ensureAndLinkDocumentTags(documentId, classification, {
-        throwOnError: true,
-      });
-      await updateDocumentTaggingState(documentId, "COMPLETED");
-    } catch (tagErr) {
-      console.warn("3-level document tagging warning:", tagErr.message);
-      taggingStatus = "FAILED";
-      await markDocumentTaggingFailed(documentId, tagErr, taggingContext);
-    }
-
     // Persist readable chunks even when the embedding provider is unavailable.
     // This keeps overview chat and the text fallback usable while embeddings
     // can be regenerated later.
     if (chunks.length > 0) {
+      let embeddings = [];
+      try {
+        const batchResult = await createBatchEmbeddings(chunks, "document");
+        if (Array.isArray(batchResult)) {
+          embeddings = batchResult;
+        }
+      } catch (embeddingErr) {
+        console.warn(
+          `Could not generate batch embeddings for document ${documentId}:`,
+          embeddingErr.message,
+        );
+      }
+
       const chunkRows = chunks.map((chunk, index) => {
+        const rawEmbedding = embeddings[index];
+        const vectorLiteral = Array.isArray(rawEmbedding)
+          ? toVectorLiteral(rawEmbedding) ?? null
+          : null;
         return {
           document_id: documentId,
           chunk_index: index,
           content: chunk,
-          embedding: null,
+          embedding: vectorLiteral,
         };
       });
 
@@ -305,30 +323,6 @@ async function processDocumentWithAI(
         .from("document_chunks")
         .insert(chunkRows);
       if (insertChunksError) throw insertChunksError;
-
-      const embeddings = await createBatchEmbeddings(chunks, "document");
-      const embeddingUpdates = embeddings
-        .map((embedding, index) => ({ embedding, index }))
-        .filter(({ embedding }) => Array.isArray(embedding));
-
-      await mapWithConcurrency(
-        embeddingUpdates,
-        EMBEDDING_CONCURRENCY,
-        async ({ embedding, index }) => {
-          const { error: updateEmbeddingError } = await supabase
-            .from("document_chunks")
-            .update({ embedding: toVectorLiteral(embedding) })
-            .eq("document_id", documentId)
-            .eq("chunk_index", index);
-
-          if (updateEmbeddingError) {
-            console.warn(
-              `Could not persist embedding for document ${documentId}, chunk ${index}:`,
-              updateEmbeddingError.message,
-            );
-          }
-        },
-      );
     }
 
     return {
@@ -370,7 +364,7 @@ async function processDocumentWithAI(
 async function processWorkspaceDocumentInBackground(
   file,
   documentId,
-  storagePath,
+  _storagePath,
   userTags,
   taggingContext = {},
 ) {
@@ -516,47 +510,7 @@ exports.listMyDocuments = async (req, res) => {
       query = query.eq("workspace_id", workspaceId);
     }
 
-    let { data, error } = await query.order("created_at", { ascending: false });
-
-    if (error && isMissingTaggingColumnError(error)) {
-      let fallbackQuery = supabase
-        .from("documents")
-        .select(
-          `
-          id,
-          uploader_id,
-          workspace_id,
-          library_id,
-          title,
-          file_size_bytes,
-          is_public,
-          status,
-          ai_reject_reason,
-          created_at
-        `
-        )
-        .eq("uploader_id", userID)
-        .is("deleted_at", null);
-
-      if (libraryId) {
-        fallbackQuery = fallbackQuery.eq("library_id", libraryId);
-      }
-
-      if (workspaceId) {
-        fallbackQuery = fallbackQuery.eq("workspace_id", workspaceId);
-      }
-
-      const fallbackResult = await fallbackQuery.order("created_at", { ascending: false });
-      if (!fallbackResult.error) {
-        data = (fallbackResult.data || []).map((doc) => ({
-          ...doc,
-          tagging_status: "COMPLETED",
-          tagging_error: null,
-          tagging_updated_at: doc.created_at,
-        }));
-        error = null;
-      }
-    }
+    const { data, error } = await query.order("created_at", { ascending: false });
 
     if (error) {
       throw error;
@@ -596,7 +550,8 @@ exports.listMyDocuments = async (req, res) => {
       const { data: chunkRows, error: chunkError } = await supabase
         .from("document_chunks")
         .select("document_id")
-        .in("document_id", approvedDocumentIds);
+        .in("document_id", approvedDocumentIds)
+        .eq("chunk_index", 0);
 
       if (chunkError) {
         throw chunkError;
@@ -1004,36 +959,6 @@ exports.uploadDocuments = async (req, res) => {
     }
 
     // 2. Nếu tất cả đều qua kiểm định, tiến hành upload và lưu database
-    const tagPromiseCache = new Map();
-
-    function resolveTag(tagName) {
-      if (!tagPromiseCache.has(tagName)) {
-        tagPromiseCache.set(
-          tagName,
-          (async () => {
-            let { data: tagData } = await supabase
-              .from("tags")
-              .select("id")
-              .eq("name", tagName)
-              .maybeSingle();
-
-            if (!tagData) {
-              const { data: newTag, error: newTagError } = await supabase
-                .from("tags")
-                .insert({ name: tagName })
-                .select("id")
-                .single();
-
-              if (!newTagError) tagData = newTag;
-            }
-
-            return tagData;
-          })(),
-        );
-      }
-
-      return tagPromiseCache.get(tagName);
-    }
 
     const uploadedDocuments = await mapWithConcurrency(
       processedFilesData,
@@ -1080,35 +1005,7 @@ exports.uploadDocuments = async (req, res) => {
         })
         .select("*").single();
 
-      if (insertError && isMissingTaggingColumnError(insertError)) {
-        const fallbackInsert = await supabase
-          .from("documents")
-          .insert({
-            uploader_id: userID,
-            workspace_id: workspaceId,
-            library_id: libraryId,
-            title: file.originalname,
-            file_url: storagePath,
-            file_size_bytes: file.size,
-            is_public: targetLibrary ? Boolean(targetLibrary.is_public) : false,
-            status: status,
-            ai_reject_reason: aiRejectReason,
-            replacement_document_ids: isDirectWorkspaceUpload
-              ? replacedDocumentIds
-              : [],
-          })
-          .select("*").single();
-
-        document = fallbackInsert.data;
-        insertError = fallbackInsert.error;
-      }
-
       if (insertError) throw insertError;
-
-      // Lưu tags vào DB
-      // Loại bỏ các tag trùng lặp và làm sạch
-      const uniqueTags = [...new Set(userTags.map(t => t.trim().toLowerCase().replace("#", "")))];
-
 
       // Gọi hàm xử lý AI (embedding và chunking)
       const shouldKeepReviewStatus = Boolean(workspaceId);
@@ -1199,6 +1096,17 @@ exports.uploadDocuments = async (req, res) => {
               .eq("id", document.id);
             throw replacementDeleteError;
           }
+
+          await Promise.allSettled([
+            supabase
+              .from("document_chunks")
+              .delete()
+              .in("document_id", replacedDocumentIds),
+            supabase
+              .from("document_tags")
+              .delete()
+              .in("document_id", replacedDocumentIds),
+          ]);
         }
 
         return {
@@ -1251,7 +1159,7 @@ exports.suggestDocumentTags = async (req, res) => {
   } catch (error) {
     console.error("Lỗi suggestDocumentTags:", error);
     const errorStatus = Number(error?.status || error?.statusCode);
-    const isAiQuotaError = errorStatus === 429;
+    const isAiQuotaError = errorStatus === 429 || errorStatus === 402;
     const isAiServiceUnavailable = errorStatus === 503;
     const isTemporaryAiError = isAiQuotaError || isAiServiceUnavailable;
 
@@ -1347,7 +1255,9 @@ exports.downloadDocument = async (req, res) => {
 
     const { data: document, error: documentError } = await supabase
       .from("documents")
-      .select("*")
+      .select(
+        "id, uploader_id, library_id, workspace_id, title, file_url, file_size_bytes, is_public, status, deleted_at",
+      )
       .eq("id", documentId)
       .is("deleted_at", null)
       .maybeSingle();
@@ -1411,7 +1321,9 @@ exports.viewDocument = async (req, res) => {
 
     const { data: document, error: documentError } = await supabase
       .from("documents")
-      .select("*")
+      .select(
+        "id, uploader_id, library_id, workspace_id, title, file_url, file_size_bytes, is_public, status, deleted_at",
+      )
       .eq("id", documentId)
       .is("deleted_at", null)
       .maybeSingle();
@@ -1475,7 +1387,9 @@ exports.deleteDocument = async (req, res) => {
 
     const { data: document, error: documentError } = await supabase
       .from("documents")
-      .select("*")
+      .select(
+        "id, uploader_id, library_id, workspace_id, title, file_url, file_size_bytes, is_public, status, deleted_at",
+      )
       .eq("id", documentId)
       .is("deleted_at", null)
       .maybeSingle();
