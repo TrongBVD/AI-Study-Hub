@@ -153,8 +153,6 @@ async function runCodex({ prompt, task }, config, signal) {
     "-c", 'model_providers.agentrouter.env_key="AGENTROUTER_API_KEY"',
     "-c", 'model_providers.agentrouter.wire_api="responses"',
     "-c", "model_providers.agentrouter.supports_websockets=false",
-    "-c", "model_providers.agentrouter.request_max_retries=0",
-    "-c", "model_providers.agentrouter.stream_max_retries=0",
     "-c", 'approval_policy="never"',
     "-c", 'web_search="disabled"',
     "-c", `model_reasoning_effort=${JSON.stringify(config.reasoningEffort)}`,
