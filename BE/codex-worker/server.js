@@ -119,6 +119,40 @@ function codexFailure(error) {
   }
 }
 
+const tracedEventTypes = new Set([
+  "response.created", "response.in_progress", "response.output_item.added",
+  "response.output_item.done", "response.content_part.added", "response.content_part.done",
+  "response.output_text.delta", "response.output_text.done", "response.completed",
+  "response.done", "response.failed", "response.incomplete", "error",
+]);
+
+function logResponseEvents(stderr) {
+  const counts = {};
+  for (const line of stderr.split("\n")) {
+    const marker = "SSE event: ";
+    const start = line.indexOf(marker);
+    if (start === -1 || !line.slice(0, start).includes("codex_api::sse::responses")) continue;
+
+    const frame = line.slice(start + marker.length).trim();
+    let label = "done_marker";
+    if (frame !== "[DONE]") {
+      try {
+        const event = JSON.parse(frame);
+        label = tracedEventTypes.has(event?.type) ? event.type : "other";
+        if (event?.object === "chat.completion.chunk") label = "chat_completion_chunk";
+        if (event?.type === "response.completed" && !event.response?.id) label = "completion_missing_id";
+      } catch {
+        label = "invalid_json";
+      }
+    }
+    counts[label] = (counts[label] || 0) + 1;
+  }
+  const end = /stream closed before response\.completed/i.test(stderr)
+    ? "closed_before_completion"
+    : /idle timeout waiting for SSE/i.test(stderr) ? "idle_timeout" : undefined;
+  console.info(`[codex-worker] response_event_counts ${JSON.stringify({ counts, end })}`);
+}
+
 function checkAnalysis(text) {
   let result;
   try {
@@ -169,6 +203,8 @@ async function runCodex({ prompt, task }, config, signal) {
     CODEX_HOME: cwd,
     AGENTROUTER_API_KEY: config.routerKey,
   };
+  const traceResponseEvents = process.env.CODEX_TRACE_RESPONSE_EVENTS === "1";
+  if (traceResponseEvents) env.RUST_LOG = "codex_api::sse::responses=trace";
   if (process.platform === "win32") {
     env.SystemRoot = process.env.SystemRoot;
     env.USERPROFILE = cwd;
@@ -189,8 +225,11 @@ async function runCodex({ prompt, task }, config, signal) {
 
     let stdout;
     try {
-      ({ stdout } = await execution);
+      const output = await execution;
+      stdout = output.stdout;
+      if (traceResponseEvents) logResponseEvents(output.stderr);
     } catch (error) {
+      if (traceResponseEvents) logResponseEvents(error.stderr || "");
       throw codexFailure(error);
     }
 
