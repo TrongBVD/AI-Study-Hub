@@ -1,0 +1,50 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["tagValidations", "aiRecommendedTags", "hierarchicalTags", "sensitivity"],
+  "properties": {
+    "tagValidations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["tag", "isValid", "recommendedReplacement", "reason"],
+        "properties": {
+          "tag": { "type": "string" },
+          "isValid": { "type": "boolean" },
+          "recommendedReplacement": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "aiRecommendedTags": { "type": "array", "items": { "type": "string" } },
+    "hierarchicalTags": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level1", "level2", "level3"],
+      "properties": {
+        "level1": {
+          "type": "string",
+          "enum": [
+            "Literature", "Mathematics", "History", "Languages", "Geography",
+            "Physics", "Chemistry", "Biology", "Information Technology",
+            "Engineering & Technology: Engineering", "Architecture", "Economics",
+            "Business Administration", "Finance & Banking", "Medicine", "Law", "Other"
+          ]
+        },
+        "level2": { "type": ["string", "null"] },
+        "level3": { "type": ["string", "null"] }
+      }
+    },
+    "sensitivity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["classification", "word", "suspicious_text"],
+      "properties": {
+        "classification": { "type": "string", "enum": ["SEVERE", "MILD", "NONE"] },
+        "word": { "type": ["string", "null"] },
+        "suspicious_text": { "type": ["string", "null"] }
+      }
+    }
+  }
+}
