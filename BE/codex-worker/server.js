@@ -102,15 +102,20 @@ function codexFailure(error) {
   const events = readEvents(error.stdout);
   const failedTurn = events.findLast((event) => event?.type === "turn.failed");
   const finalError = events.findLast((event) => event?.type === "error");
-  const details = [failedTurn?.error?.message, finalError?.message].join(" ");
-  const status = details.match(/\b(?:unexpected status|status code|http)[:\s]+(401|402|403|404|429)\b/i)?.[1];
+  const details = [failedTurn?.error?.message, finalError?.message, error.stderr].join(" ");
+  const status = details.match(/\b(?:unexpected status|status code|http(?: status)?)[:\s]+([45]\d\d)\b/i)?.[1];
   switch (status) {
     case "401":
     case "403": return httpError(502, "router_access_denied");
     case "402": return httpError(402, "router_quota_exhausted");
     case "404": return httpError(502, "router_model_or_endpoint_missing");
     case "429": return httpError(429, "router_rate_limited");
-    default: return httpError(502, "codex_generation_failed");
+    default:
+      if (status) return httpError(502, `router_http_${status}`);
+      if (/stream (?:ended|disconnected|closed).*before completion|stream error:/i.test(details)) {
+        return httpError(502, "router_stream_incomplete");
+      }
+      return httpError(502, "codex_generation_failed");
   }
 }
 
