@@ -119,64 +119,6 @@ function codexFailure(error) {
   }
 }
 
-const tracedEventTypes = new Set([
-  "response.created", "response.in_progress", "response.output_item.added",
-  "response.output_item.done", "response.content_part.added", "response.content_part.done",
-  "response.output_text.delta", "response.output_text.done", "response.completed",
-  "response.done", "response.failed", "response.incomplete", "error",
-]);
-
-function logResponseEvents(stderr) {
-  const counts = {};
-  for (const line of stderr.split("\n")) {
-    const marker = "SSE event: ";
-    const start = line.indexOf(marker);
-    if (start === -1 || !line.slice(0, start).includes("codex_api::sse::responses")) continue;
-
-    const frame = line.slice(start + marker.length).trim();
-    let label = "done_marker";
-    if (frame !== "[DONE]") {
-      try {
-        const event = JSON.parse(frame);
-        label = tracedEventTypes.has(event?.type) ? event.type : "other";
-        if (event?.object === "chat.completion.chunk") label = "chat_completion_chunk";
-        if (event?.type === "response.completed" && !event.response?.id) label = "completion_missing_id";
-      } catch {
-        label = "invalid_json";
-      }
-    }
-    counts[label] = (counts[label] || 0) + 1;
-  }
-  const end = /stream closed before response\.completed/i.test(stderr)
-    ? "closed_before_completion"
-    : /idle timeout waiting for SSE/i.test(stderr) ? "idle_timeout" : undefined;
-  console.info(`[codex-worker] response_event_counts ${JSON.stringify({ counts, end })}`);
-}
-
-async function logRouterResponseType(config, signal) {
-  if (new URL(config.baseUrl).origin !== "https://agentrouter.org") return;
-
-  try {
-    const response = await fetch(`${config.baseUrl}/responses`, {
-      method: "POST",
-      redirect: "manual",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: config.model, input: "OK", stream: true }),
-    });
-    const mime = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
-    const format = ["text/html", "application/json", "text/event-stream"].includes(mime) ? mime : "other";
-    const reader = response.body?.getReader();
-    const { value } = (await reader?.read()) || {};
-    const bodyPrefix = value ? Buffer.from(value.subarray(0, 8192)).toString("utf8") : "";
-    reader?.cancel().catch(() => {});
-    const browserChallenge = /aliyun_waf_|initAliyunCaptcha|cf-chl-|cf-turnstile/i.test(bodyPrefix);
-    console.info(`[codex-worker] router_http_probe ${JSON.stringify({ status: response.status, format, browserChallenge })}`);
-  } catch {
-    console.info("[codex-worker] router_http_probe {\"requestFailed\":true}");
-  }
-}
-
 function checkAnalysis(text) {
   let result;
   try {
@@ -227,8 +169,6 @@ async function runCodex({ prompt, task }, config, signal) {
     CODEX_HOME: cwd,
     AGENTROUTER_API_KEY: config.routerKey,
   };
-  const traceResponseEvents = process.env.CODEX_TRACE_RESPONSE_EVENTS === "1";
-  if (traceResponseEvents) env.RUST_LOG = "codex_api::sse::responses=trace";
   if (process.platform === "win32") {
     env.SystemRoot = process.env.SystemRoot;
     env.USERPROFILE = cwd;
@@ -249,14 +189,8 @@ async function runCodex({ prompt, task }, config, signal) {
 
     let stdout;
     try {
-      const output = await execution;
-      stdout = output.stdout;
-      if (traceResponseEvents) logResponseEvents(output.stderr);
+      ({ stdout } = await execution);
     } catch (error) {
-      if (traceResponseEvents) {
-        logResponseEvents(error.stderr || "");
-        await logRouterResponseType(config, signal);
-      }
       throw codexFailure(error);
     }
 
